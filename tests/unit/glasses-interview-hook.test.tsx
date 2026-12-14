@@ -346,6 +346,39 @@ describe("glasses interview hook when the wearer restates the topic", () => {
     view.unmount();
   });
 
+  it("lets the restated topic win over a question that was heard wrong", async () => {
+    const view = await renderReady();
+    // 聞き違えた質問（話題の「目標」が入っていない）が出ている。
+    const misheard = remoteItem(
+      "item-1",
+      "その前提に含めてお話しいただけるでしょうか？",
+    );
+    view.rerender({ items: [misheard] });
+    await waitFor(() => expect(answerQuestions).toHaveLength(1));
+    let result: string | undefined;
+    act(() => {
+      result = view.result.current.submitQuestionCue("目標と前提");
+    });
+    expect(result).toBe("submitted");
+    await waitFor(() => expect(answerQuestions).toHaveLength(2));
+    expect(view.result.current.latestTurn?.source).toBe("self-cue");
+    view.unmount();
+  });
+
+  it("does not ask again when the question on screen already has the topic", async () => {
+    const view = await renderReady();
+    view.rerender({
+      items: [remoteItem("item-1", "就活の軸とその理由を教えてください。")],
+    });
+    await waitFor(() => expect(answerQuestions).toHaveLength(1));
+    let result: string | undefined;
+    act(() => {
+      result = view.result.current.submitQuestionCue("就活の軸");
+    });
+    expect(result).toBe("duplicate");
+    view.unmount();
+  });
+
   it("uses what the interviewer was heard saying, when it matches the topic", async () => {
     // 言い終わる前に途切れた質問（質問として検知されない）。
     const heard = "今まで何か挫折経験って言われるものは";
@@ -354,6 +387,23 @@ describe("glasses interview hook when the wearer restates the topic", () => {
       view.result.current.submitQuestionCue("挫折");
     });
     await waitFor(() => expect(answerQuestions).toEqual([heard]));
+    view.unmount();
+  });
+
+  it("asks the interviewer's next question even when it shares a word with the restated topic", async () => {
+    const view = await renderReady();
+    act(() => {
+      view.result.current.submitQuestionCue("目標と前提");
+    });
+    await waitFor(() => expect(answerQuestions).toHaveLength(1));
+    // 15 秒後、面接官が次の質問をした（「目標」だけが言い直した話題と重なる）。
+    const later = Date.now() + 15_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => later);
+    const next = "その目標を達成するために、どういう取り組みをしましたか？";
+    view.rerender({ items: [remoteItem("item-2", next)] });
+    await waitFor(() => expect(answerQuestions).toHaveLength(2));
+    expect(answerQuestions[1]).toContain("取り組み");
+    clock.mockRestore();
     view.unmount();
   });
 

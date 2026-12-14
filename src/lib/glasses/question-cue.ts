@@ -14,11 +14,18 @@ const maxTopicLength = 24;
 const maxCueLeadLength = 20;
 /** キーワードだけで質問として扱う発話の長さの上限（句読点を除いた文字数）。 */
 const maxKeywordUtteranceLength = 12;
+/** キーワードだけの発話で、決まった話題の語が占める割合の下限。 */
+const minKeywordShareOfUtterance = 0.5;
 
-/** 「そうですね」。発話の頭の「そ」が前の区切りに回ったもの（うですね）も受け付ける。 */
+/**
+ * 「そうですね」。発話の頭の「そ」が前の区切りに回ったもの（うですね）も受け付ける。
+ * 文字起こしが「ね」を落とした「そうです。」も受け付ける（実際に「そうですね、得られた
+ * もの」が「そうです。」「得られたもの」の 2 つの区切りになった）。
+ */
 const souDesuNePattern =
-  /(?:そうですね(?:ぇ|え)?|そうですよね|そうでございますね)/g;
-const souDesuNeTest = /(?:そうですね|そうですよね|そうでございますね)/;
+  /(?:そうですね(?:ぇ|え)?|そうですよね|そうでございますね|そうです(?=[、。？?！!]|$))/g;
+const souDesuNeTest =
+  /(?:そうですね|そうですよね|そうでございますね|そうです(?:[、。？?！!]|$))/;
 const clippedSouDesuNePattern = /^う(?:ですね|ですよね)/;
 
 const delimiterPattern = /[、。？?！!]/;
@@ -44,9 +51,12 @@ const topicEndPhrases = [
 /** 話題の後ろに付いていたら外す言い方。 */
 const trailingTopicPattern =
   /(?:っていうのは|というのは|っていうのが|って|とは|は|について|に関して|と言いますか|といいますか|と申しますか|というと|っていうと|ですかね|ですよね|ですね|ですか|でしょうか|です)$/;
-/** 話題の前に付いていたら外す言い方（つなぎの言葉）。 */
+/**
+ * 話題の前に付いていたら外す言い方（つなぎの言葉）。「あ」「あの」などは言葉の頭にもなる
+ * （「あなたらしさ」「あの時の経験」）ので、区切りが続くときだけ外す。
+ */
 const leadingFillerPattern =
-  /^(?:(?:はい|ええ|うん|うーん|えー|えーと|えっと|あの|あのー|あっ|あ|まあ|まぁ)[、。]*)+/;
+  /^(?:(?:えー|えーと|えっと|あのー|うーん)[、。]*|(?:はい|ええ|うん|あの|あっ|あ|まあ|まぁ)(?:[、。]+|$))+/;
 /**
  * 答えの言い出しと同じ形の話題の終わり方。助詞で続く（「趣味は、」「志望動機が」）、
  * 言い切る（「ゲーム開発です。」）、言葉を探す（「趣味と言いますか、」）。質問を出した
@@ -54,20 +64,23 @@ const leadingFillerPattern =
  * 私は…」は、職種の質問への答えだった）。
  */
 const answerLikeEndingPattern =
-  /(?:は|が|を|で|に|って|というのは|っていうのは|です|と言いますか|といいますか|と申しますか|というと|っていうと|について|に関して|ということで)$/;
-/** strict のとき、「そうですね」のあとの話題に続いてよいもの（区切りか「ですね」「ですか」）。 */
+  /(?:は|が|を|で|に|って|というのは|っていうのは|です|と言いますか|といいますか|と申しますか|というと|っていうと|ということで)$/;
+/**
+ * strict のとき、「そうですね」のあとの話題に続いてよいもの（区切りか「ですね」「ですか」）。
+ * 「転勤について、」も言い直し（「転勤については、」は答えの始まり）。
+ */
 const strictFollowPattern =
-  /^(?:[、。？?！!]|ですね|ですか|ですよね|でしょうか|$)/;
+  /^(?:について|に関して)?(?:[、。？?！!]|ですね|ですか|ですよね|でしょうか|$)/;
 /** 話題ではなく、文の途中で切れた形（「こと」で終わる話題は受け付ける）。 */
 const unfinishedEndingPattern =
-  /(?:ます|ました|ません|です|でした|だった|した|ている|てる|ない|たい|て|が|も|を|に|で|(?<!こ)と|から|けど|けれど|けれども|ので|のに|ば|し)$/;
+  /(?:ます|ました|ません|です|でした|だった|した|ている|てる|ない|たい|て|が|も|を|に|で|(?<!こ)と|から|けど|けれど|けれども|ので|のに|ば|し|おり|あり|なり)$/;
 
 /**
  * 決まった話題（topicQuestions）以外を話題として受け付けるときの、名詞らしい終わり方。
  * 「難しいですね、そうですね」の「難しい」のような言い方を話題と取り違えないため。
  */
 const nounLikeEndingPattern =
-  /(?:[\p{Script=Han}\p{Script=Katakana}ー0-9A-Za-zＡ-Ｚａ-ｚ０-９]|こと|もの|み|か|さ|がい|ところ|とき|かた)$/u;
+  /(?:[\p{Script=Han}\p{Script=Katakana}ー0-9A-Za-zＡ-Ｚａ-ｚ０-９]|こと|もの|み|か|さ|がい|ところ|とき|かた|違い|思い|想い|狙い|願い|出会い|振る舞い)$/u;
 /** 話題のあとに残っていても「言い終わった」とみなす言い方。 */
 const closingPattern =
   /^(?:[、。？?！!]|ですね|ですか|ですかね|ですよね|でしょうか|と言いますか|といいますか|と申しますか|というと|っていうと|について|に関して|ということで|えー|えっと|あの|まあ|はい)*$/;
@@ -125,6 +138,16 @@ const nonTopicWords = new Set([
   "1つ",
   "2つ",
   "3つ",
+  "一つ目",
+  "二つ目",
+  "三つ目",
+  "1つ目",
+  "2つ目",
+  "3つ目",
+  "最初",
+  "次",
+  "最後",
+  "具体的",
   "なるほど",
   "了解です",
   "承知しました",
@@ -222,6 +245,7 @@ const topicQuestions: Array<{ keywords: string[]; question: string }> = [
     keywords: ["貢献", "変革"],
     question: "入社後、当社にどのように貢献したいですか。",
   },
+  { keywords: ["将来の夢", "夢"], question: "将来の夢を教えてください。" },
   {
     keywords: [
       "入社後",
@@ -316,6 +340,11 @@ export type QuestionCue = {
    */
   phrase: string;
   kind: "sou-desu-ne" | "keyword";
+  /**
+   * 「そうですね」のあとに話題を言った（「そうですね、志望理由」）。答えを読み始めるときの
+   * 「そうですね、大学2年の夏、…」と同じ形なので、回答案の読み上げかどうかを話題で比べる。
+   */
+  markerFirst: boolean;
 };
 
 /** 照合用に、空白を除き、句読点の書き方をそろえる。 */
@@ -346,7 +375,14 @@ function cleanTopic(raw: string): string {
 }
 
 function isTopic(topic: string): boolean {
-  if (topic.length < minTopicLength || topic.length > maxTopicLength) {
+  // 1 文字でも、決まった話題の語（夢、軸）なら受け付ける。
+  const shortKeyword =
+    topic.length > 0 &&
+    topicQuestions.some((entry) => entry.keywords.includes(topic));
+  if (
+    (topic.length < minTopicLength && !shortKeyword) ||
+    topic.length > maxTopicLength
+  ) {
     return false;
   }
   if (delimiterPattern.test(topic) || souDesuNeTest.test(topic)) {
@@ -381,6 +417,19 @@ function findTopicQuestion(topic: string): string | null {
   return entry?.question ?? null;
 }
 
+/** 話題に含まれる決まった話題の語のうち、いちばん長いもの。 */
+function longestTopicKeyword(topic: string): string {
+  let longest = "";
+  for (const entry of topicQuestions) {
+    for (const keyword of entry.keywords) {
+      if (keyword.length > longest.length && topic.includes(keyword)) {
+        longest = keyword;
+      }
+    }
+  }
+  return longest;
+}
+
 /** 決まった話題か、名詞らしい終わり方の話題か。 */
 function isAcceptableTopic(topic: string): boolean {
   return (
@@ -402,11 +451,14 @@ function topicBefore(text: string, strict: boolean): string | null {
     if (strict && answerLikeEndingPattern.test(raw)) {
       return null;
     }
-    // 「目標と、前提」のように並べた話題は、ひとつにまとめる。
+    // 「目標と、前提」のように並べた話題や、「もう一回できたら、どう変えるか」のように
+    // 条件を付けた話題は、ひとつにまとめる。
     const previous = segments.at(-1);
     if (
       previous &&
-      /[とや]$/.test(previous) &&
+      /(?:[とや]|たら|れば|なら|ても|として|としたら|とすると)$/.test(
+        previous,
+      ) &&
       previous.length + topic.length <= maxTopicLength
     ) {
       topic = `${cleanTopic(previous)}${topic}`;
@@ -433,21 +485,41 @@ function topicAfter(
     return null;
   }
   const raw = end < 0 ? body : body.slice(0, end);
+  let tail = end < 0 ? "" : body.slice(end);
   if (
     strict &&
-    (answerLikeEndingPattern.test(raw) ||
-      !strictFollowPattern.test(end < 0 ? "" : body.slice(end)))
+    (answerLikeEndingPattern.test(raw) || !strictFollowPattern.test(tail))
   ) {
     return null;
   }
-  const topic = cleanTopic(raw);
+  let topic = cleanTopic(raw);
   if (!isAcceptableTopic(topic)) {
-    return null;
+    // 話題の途中に読点が入ることがある（「もう一回できたら、どう変えるか。」）。読点までで
+    // 話題にならなければ、次の区切りまでつなげて見る。
+    if (!tail.startsWith("、")) {
+      return null;
+    }
+    const rest = tail.slice(1);
+    const next = findTopicEnd(rest);
+    if (next < 0 && !final) {
+      return null;
+    }
+    const joined = `${raw}${next < 0 ? rest : rest.slice(0, next)}`;
+    tail = next < 0 ? "" : rest.slice(next);
+    if (
+      strict &&
+      (answerLikeEndingPattern.test(joined) || !strictFollowPattern.test(tail))
+    ) {
+      return null;
+    }
+    topic = cleanTopic(joined);
+    if (!isAcceptableTopic(topic)) {
+      return null;
+    }
   }
   if (findTopicQuestion(topic) !== null) {
     return topic;
   }
-  const tail = end < 0 ? "" : body.slice(end);
   return final && closingPattern.test(tail) ? topic : null;
 }
 
@@ -493,23 +565,28 @@ export function findQuestionCue(
         topic: before,
         phrase: normalized.slice(0, marker.end),
         kind: "sou-desu-ne",
+        markerFirst: false,
       };
     }
     const rest = normalized.slice(marker.end);
     const after = topicAfter(rest, options.final, strict);
     if (after) {
+      // 読点をはさんでつなげた話題は、元の言い方の中にそのままは見つからない。
+      const index = rest.indexOf(after);
       return {
         topic: after,
-        phrase: normalized.slice(
-          marker.start,
-          marker.end + rest.indexOf(after) + after.length,
-        ),
+        phrase:
+          index < 0
+            ? normalized.slice(marker.start)
+            : normalized.slice(marker.start, marker.end + index + after.length),
         kind: "sou-desu-ne",
+        markerFirst: true,
       };
     }
   }
 
-  // キーワードだけ（「挫折。」「強みですね」）。短い発話に限る。
+  // キーワードだけ（「挫折。」「強みですね」）。発話のほとんどが決まった話題の語のときに
+  // 限る（答えの途中で区切れた「周囲を巻き込みながら」を、周りの評価の質問と取り違えない）。
   if (options.final && markers.length === 0) {
     const bare = normalized.replace(/[、。？?！!]/g, "");
     if (
@@ -517,8 +594,12 @@ export function findQuestionCue(
       !(strict && answerLikeEndingPattern.test(bare))
     ) {
       const topic = cleanTopic(bare);
-      if (isTopic(topic) && findTopicQuestion(topic)) {
-        return { topic, phrase: bare, kind: "keyword" };
+      if (
+        isTopic(topic) &&
+        longestTopicKeyword(topic).length / topic.length >=
+          minKeywordShareOfUtterance
+      ) {
+        return { topic, phrase: bare, kind: "keyword", markerFirst: false };
       }
     }
   }
@@ -552,6 +633,140 @@ export function topicOverlap(topic: string, text: string): number {
     }
   }
   return hit / topicChars.size;
+}
+
+/**
+ * 話題の 2 文字ずつの並びのうち、text にも同じ並びで出てくる割合（0..1）。読み上げている
+ * 回答案に、話題がほぼそのまま書いてあるかを見る（文字の集まりで比べる topicOverlap より厳しい）。
+ */
+export function textCoverage(topic: string, text: string): number {
+  const source = stripCuePunctuation(topic);
+  const target = stripCuePunctuation(text);
+  if (!source || !target) {
+    return 0;
+  }
+  if (source.length === 1) {
+    return target.includes(source) ? 1 : 0;
+  }
+  let hit = 0;
+  for (let index = 0; index < source.length - 1; index += 1) {
+    if (target.includes(source.slice(index, index + 2))) {
+      hit += 1;
+    }
+  }
+  return hit / (source.length - 1);
+}
+
+/** 発話の頭の「そうですね」（前につなぎの言葉があってもよい）と、そのあとの区切り。 */
+const leadingMarkerPattern =
+  /^(?:(?:はい|ええ|うん|うーん|えー|えーと|えっと|あの|あのー|あっ|あ|まあ|まぁ)[、。]*)*(?:そうですね(?:ぇ|え)?|そうですよね|そうでございますね|そうです(?=[、。？?！!]|$)|う(?:ですね|ですよね))[、。？?！!]*/;
+
+/**
+ * 発話の頭の「そうですね」を外す。言い直し（「挫折」）のすぐあとに届いた「そうですね、…」は
+ * その言い直しの続きなので、続く答え（「そうですね、現場の課題の…」）を別の話題の言い直しと
+ * 取り違えないために使う。頭に「そうですね」がなければ、そのまま返す。
+ */
+export function stripLeadingCueMarker(text: string): string {
+  const normalized = normalizeCueText(text);
+  const match = leadingMarkerPattern.exec(normalized);
+  return match ? normalized.slice(match[0].length) : text;
+}
+
+/** 言い直しを探すのに使う、確定した 1 つの発話。 */
+export type CueUtterance = {
+  id: string;
+  text: string;
+  createdAt: number;
+  /** グラスをかけている本人の発話か（話者の判定がないときは、すべて本人とみなす）。 */
+  own: boolean;
+};
+
+/** 本人の言い直し（「挫折、そうですね」）を探す、直近の発話の時間。 */
+export const cueWindowMs = 8_000;
+/** 言い直しのすぐあとの「そうですね」を、その言い直しの続き（「挫折、そうですね」）とみなす時間。 */
+const cueTailMs = 4_000;
+/** 面接官が話したとみなす相手側の発話の長さ。これより短いもの（「ですね」）は相づちや声のもれ。 */
+const minOtherSpeechLength = 5;
+/** 相手側の発話が本人の声のもれかどうかを、前後のこの時間の本人の発話と比べて見る。 */
+const echoWindowMs = 6_000;
+/** 1 つの言い直しとしてつなげて見る、本人の発話の数（「目標と前提。」「そうですね。」）。 */
+const maxCueUtterances = 2;
+
+/**
+ * 言い直しを探す本人の発話を選ぶ。面接官が最後に話したあとの、直近の本人の発話に限る。
+ * 本人の声が相手側にもれた短い発話（「ですね」）は、面接官の発話とみなさない（「そうですね。」
+ * 「得られたもの」の間に入って、言い直しが 2 つに分かれた）。使った言い直しのすぐあとの
+ * 「そうですね」は外す（consumed は、それだけで中身のなかった発話）。followsCue は、いちばん
+ * 新しい本人の発話が使った言い直しで、まだ続きが届くかもしれないこと。
+ */
+export function pickCueUtterances(
+  utterances: CueUtterance[],
+  options: { now: number; usedIds: ReadonlySet<string> },
+): {
+  utterances: Array<{ id: string; text: string }>;
+  consumed: string[];
+  followsCue: boolean;
+} {
+  const sorted = [...utterances].sort(
+    (left, right) => left.createdAt - right.createdAt,
+  );
+  const own = sorted.filter((utterance) => utterance.own);
+  let lastOtherAt = 0;
+  for (const utterance of sorted) {
+    if (utterance.own) {
+      continue;
+    }
+    const heard = stripCuePunctuation(utterance.text);
+    if (heard.length < minOtherSpeechLength) {
+      continue;
+    }
+    const nearbyOwn = own
+      .filter(
+        (item) =>
+          Math.abs(item.createdAt - utterance.createdAt) <= echoWindowMs,
+      )
+      .map((item) => stripCuePunctuation(item.text))
+      .join("");
+    if (nearbyOwn.includes(heard)) {
+      continue;
+    }
+    lastOtherAt = Math.max(lastOtherAt, utterance.createdAt);
+  }
+  const followsUsedCue = (index: number) => {
+    const previous = own[index - 1];
+    return (
+      previous !== undefined &&
+      options.usedIds.has(previous.id) &&
+      own[index].createdAt - previous.createdAt <= cueTailMs
+    );
+  };
+  const candidates = own
+    .map((utterance, index) => ({ utterance, index }))
+    .filter(
+      ({ utterance }) =>
+        utterance.createdAt > lastOtherAt &&
+        options.now - utterance.createdAt < cueWindowMs &&
+        !options.usedIds.has(utterance.id),
+    )
+    .slice(-maxCueUtterances);
+  const picked: Array<{ id: string; text: string }> = [];
+  const consumed: string[] = [];
+  for (const { utterance, index } of candidates) {
+    const text = followsUsedCue(index)
+      ? stripLeadingCueMarker(utterance.text)
+      : utterance.text;
+    if (!stripCuePunctuation(text)) {
+      consumed.push(utterance.id);
+      continue;
+    }
+    picked.push({ id: utterance.id, text });
+  }
+  const latest = own.at(-1);
+  const followsCue =
+    latest !== undefined &&
+    (options.usedIds.has(latest.id) || consumed.includes(latest.id)) &&
+    options.now - latest.createdAt <= cueTailMs;
+  return { utterances: picked, consumed, followsCue };
 }
 
 /** 直前に聞き取れた面接官の発話がこの割合以上で話題と重なれば、その発話を質問に使う。 */

@@ -57,7 +57,11 @@ import {
 } from "@/lib/glasses/prompter";
 import {
   findQuestionCue,
+  pickCueUtterances,
   stripCuePunctuation,
+  stripLeadingCueMarker,
+  textCoverage,
+  type QuestionCue,
 } from "@/lib/glasses/question-cue";
 import {
   retranscribe,
@@ -124,13 +128,19 @@ const maxRetryAudioBytes = 22 * 16_000 * 2;
 /** やり直しのために音声を取っておく区切りの数。 */
 const maxRetryAudioItems = 6;
 
-/** 本人の言い直し（「挫折、そうですね」）を探す、直近の発話の時間。 */
-const cueWindowMs = 8_000;
 /**
- * 面接官の質問を出してからこの間は、助詞で続く言い方を言い直しとみなさない。答え始めは
+ * 質問を出してからこの間は、助詞で続く言い方を言い直しとみなさない。答え始めは
  * 質問の 10〜15 秒あとになることがある（回答案を読んでから話し始めるため）。
  */
 const cueStrictAfterQuestionMs = 45_000;
+/** これより短い言い直し（「取り組み」）は、回答案の読み上げかどうかを比べない。 */
+const minReadingPhraseLength = 6;
+/**
+ * 「そうですね、XX」の XX がこの長さ以上で、読み上げている回答案にほぼそのまま（2 文字ずつの
+ * 並びの 8 割以上が）書いてあれば、言い直しではなく読み上げの始まりとみなす。
+ */
+const minReadingTopicLength = 5;
+const readingTopicCoverage = 0.8;
 /** 同じ言い直しを、この時間のうちは二度使わない。 */
 const cueRepeatWindowMs = 20_000;
 
@@ -402,53 +412,61 @@ export function GlassesInterviewScreen({
     }
     const now = Date.now();
     const cueState = cueStateRef.current;
-    const finals = activeItems
-      .filter((item) => item.final && item.text.trim())
-      .sort((left, right) => left.createdAt - right.createdAt);
-    // 面接官が最後に話したあとの、本人の発話だけを見る。話者の判定が届かないとき
-    // （スマホのマイク）は、だれの発話か分からないので、直近の発話をそのまま見る。
-    let lastOtherAt = 0;
-    if (speakerRoleSeen) {
-      for (const item of finals) {
-        if (
-          !isOwnUtterance(item) &&
-          normalizeTranscriptForSubmit(item.text).length > 2
-        ) {
-          lastOtherAt = Math.max(lastOtherAt, item.createdAt);
-        }
-      }
+    // 面接官が最後に話したあとの、本人の直近の発話を見る。話者の判定が届かないとき
+    // （スマホのマイク）は、だれの発話か分からないので、すべて本人の発話として見る。
+    const picked = pickCueUtterances(
+      activeItems
+        .filter((item) => item.final && item.text.trim())
+        .map((item) => ({
+          id: item.id,
+          text: item.text,
+          createdAt: item.createdAt,
+          own: !speakerRoleSeen || isOwnUtterance(item),
+        })),
+      { now, usedIds: cueState.usedIds },
+    );
+    for (const id of picked.consumed) {
+      cueState.usedIds.add(id);
     }
-    const own = finals
-      .filter(
-        (item) =>
-          (!speakerRoleSeen || isOwnUtterance(item)) &&
-          item.createdAt > lastOtherAt &&
-          now - item.createdAt < cueWindowMs &&
-          !cueState.usedIds.has(item.id),
-      )
-      .slice(-2);
     const partialItem = activeItems.find((item) => !item.final);
-    const partial =
+    let partial =
       partialItem &&
       !cueState.usedIds.has(partialItem.id) &&
       (!speakerRoleSeen || ownSpeakingRef.current)
         ? partialItem.text
         : "";
-    const text = own.map((item) => item.text).join("") + partial;
-    if (!text.trim()) {
-      return;
+    if (partial && picked.utterances.length === 0 && picked.followsCue) {
+      // 言い直し（「挫折」）のすぐあとの「そうですね、…」は、その言い直しの続き。
+      partial = stripLeadingCueMarker(partial);
     }
-    // 面接官の質問を出したばかりのときは、「そうですね、趣味は、…」のような答え始めを
-    // 言い直しと取り違えないよう、助詞で続かない言い方（「そうですね、趣味、」）だけにする。
+    // 質問を出したばかり（面接官の声からでも、言い直しからでも）のときは、
+    // 「そうですね、趣味は、…」のような答え始めを言い直しと取り違えないよう、
+    // 助詞で続かない言い方（「そうですね、趣味、」「趣味、そうですね」）だけにする。
     const strict =
-      latestTurn?.source === "remote-audio" &&
+      latestTurn !== null &&
       now - latestTurn.createdAt < cueStrictAfterQuestionMs;
-    const cue = findQuestionCue(text, { final: !partial, strict });
+    // つなげた形から探し、なければ新しい発話だけで探す。前の答えの終わりとつながって
+    // 「そうですね」が後ろにずれると、言い直しとみなせなくなるため。
+    let cue: QuestionCue | null = null;
+    for (
+      let count = picked.utterances.length;
+      count >= 0 && cue === null;
+      count -= 1
+    ) {
+      const text =
+        picked.utterances
+          .slice(picked.utterances.length - count)
+          .map((utterance) => utterance.text)
+          .join("") + partial;
+      if (text.trim()) {
+        cue = findQuestionCue(text, { final: !partial, strict });
+      }
+    }
     if (!cue) {
       return;
     }
-    for (const item of own) {
-      cueState.usedIds.add(item.id);
+    for (const utterance of picked.utterances) {
+      cueState.usedIds.add(utterance.id);
     }
     if (partialItem && partial) {
       cueState.usedIds.add(partialItem.id);
@@ -463,8 +481,14 @@ export function GlassesInterviewScreen({
     cueState.lastPhrase = phrase;
     cueState.lastAt = now;
     // 読み上げている回答案に同じ言い方が書いてあれば、言い直しではなく読み上げ。
-    const reading =
-      phrase.length > 0 && stripCuePunctuation(latestAnswer).includes(phrase);
+    // 「取り組み」のような短い言い方は回答案にもよく出るので、短いものは比べない
+    // （質問を出したあとに「取り組み、そうですね」と言い直したのを、読み上げと取り違えた）。
+    // 「そうですね、XX」は答えを読み始めるときと同じ形なので、XX だけを回答案と比べる。
+    const reading = cue.markerFirst
+      ? cue.topic.length >= minReadingTopicLength &&
+        textCoverage(cue.topic, latestAnswer) >= readingTopicCoverage
+      : phrase.length >= minReadingPhraseLength &&
+        stripCuePunctuation(latestAnswer).includes(phrase);
     const result = reading ? "reading" : submitQuestionCue(cue.topic);
     diagnosticsRef.current?.log("cue", {
       topic: cue.topic,

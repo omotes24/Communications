@@ -90,8 +90,12 @@ const conversationContextTurns = 6;
 const classifyGateTimeoutMs = 2500;
 /** 自分の読み上げかどうかを確かめる、直近の発話の数。 */
 const ownReadingCheckItems = 6;
-/** 話題がこの割合以上重なれば、同じ質問とみなす（topicOverlap）。 */
-const cueSameTopicOverlap = 0.5;
+/**
+ * 言い直した話題が質問に入っているとみなす重なり（topicOverlap。話題の語がすべて入っている）。
+ * 一部の語だけが重なる質問（「目標と前提」のあとの「その目標を達成するために、どういう
+ * 取り組みを…」）は、別の質問として扱う。
+ */
+const cueCoveredOverlap = 1;
 /** 同じ話題の質問がこの時間内に出ていれば、本人の言い直しで出し直さない。 */
 const cueDuplicateWindowMs = 20_000;
 /**
@@ -415,7 +419,7 @@ export function useGlassesInterview({
           recentCue &&
           (now - recentCue.createdAt < remoteAfterCueQuietMs ||
             topicOverlap(recentCue.cueTopic ?? "", question) >=
-              cueSameTopicOverlap)
+              cueCoveredOverlap)
         ) {
           return;
         }
@@ -873,17 +877,23 @@ export function useGlassesInterview({
         return "not-ready";
       }
       const now = Date.now();
+      // 話題の語がすべて入っている質問なら、同じ話題とみなす。一部しか入っていない
+      // （聞き違えた「その前提に含めて…」に「目標と前提」と言い直した）なら、言い直しを優先する。
       const sameTopic = (turn: GlassesTurn) =>
         [turn.cueTopic, turn.question, turn.classifiedQuestion].some(
           (text) =>
             Boolean(text) &&
-            topicOverlap(topic, text ?? "") >= cueSameTopicOverlap,
+            topicOverlap(topic, text ?? "") >= cueCoveredOverlap,
         );
       const recentTurns = turnsRef.current.filter(
         (turn) => now - turn.createdAt < cueDuplicateWindowMs,
       );
-      // 同じ話題の質問がもう出ている（判定待ちを含む）。
-      if (recentTurns.some(sameTopic)) {
+      // 同じ話題の質問がもう出ている（画面に出ているいちばん新しい質問か、判定待ちの質問）。
+      const latestTurn = turnsRef.current.at(-1);
+      if (
+        (latestTurn && sameTopic(latestTurn)) ||
+        recentTurns.some((turn) => turn.pending && sameTopic(turn))
+      ) {
         return "duplicate";
       }
       if (
