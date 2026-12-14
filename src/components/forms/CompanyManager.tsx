@@ -27,6 +27,7 @@ import {
   type CompanyProfile,
   type UserProfile,
 } from "@/lib/schemas/interview";
+import { readApiJson, toClientErrorMessage } from "@/lib/api/read-api-json";
 import { useAppStorage } from "@/lib/storage/use-app-storage";
 import { cn } from "@/lib/utils";
 
@@ -296,11 +297,15 @@ export function CompanyManager() {
           additionalNotes,
         }),
       });
-      if (!response.ok) {
-        const data = (await response.json()) as { error?: string };
-        throw new Error(data.error ?? "企業調査に失敗しました");
+      const parsedCompany = companyProfileSchema.safeParse(
+        await readApiJson(response, "企業調査に失敗しました"),
+      );
+      if (!parsedCompany.success) {
+        throw new Error(
+          "企業調査の結果を読み取れませんでした。もう一度お試しください。",
+        );
       }
-      const researched = companyProfileSchema.parse(await response.json());
+      const researched = parsedCompany.data;
       const existingCompany = storage.companies.find(
         (company) => company.id === draft.id,
       );
@@ -317,9 +322,7 @@ export function CompanyManager() {
       setStatus("会社スロットに保存しました。");
       finishProgress();
     } catch (error) {
-      setStatus(
-        error instanceof Error ? error.message : "企業調査に失敗しました",
-      );
+      setStatus(toClientErrorMessage(error, "企業調査に失敗しました"));
       setResearchProgress(null);
     } finally {
       setLoading(false);

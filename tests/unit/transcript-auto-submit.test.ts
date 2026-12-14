@@ -6,6 +6,7 @@ import {
   createTranscriptSubmitKey,
   extractLikelyInterviewQuestion,
   findRecentTranscriptSubmitFingerprint,
+  isShortFollowUpQuestion,
   isSubmittableTranscript,
   looksCompleteInterviewQuestion,
   looksLikeInterviewQuestion,
@@ -241,6 +242,111 @@ describe("transcript auto submit helpers", () => {
     );
     expect(formatTranscriptItemsForReading(merged)).toBe(
       "面白いですね。あなたの弱みを教えてください。",
+    );
+  });
+});
+
+describe("question endings beyond ですか", () => {
+  const complete = (text: string) => looksCompleteInterviewQuestion(text);
+
+  it("treats hedged and negative polite endings as complete questions", () => {
+    expect(complete("その経験の中で一番大変だったことは何ですかね。")).toBe(true);
+    expect(complete("当社を志望された理由は何でしょうかね")).toBe(true);
+    expect(complete("チームをまとめた経験はありますかね。")).toBe(true);
+    expect(complete("もう少し詳しく聞かせてもらえませんか。")).toBe(true);
+    expect(complete("そのとき周りの反応はどうでしたか")).toBe(true);
+    expect(complete("ほかに工夫した点はありませんでしたか。")).toBe(true);
+    expect(complete("それは本当に自分の力だったと言えるだろうか。")).toBe(true);
+  });
+
+  it("accepts question endings with or without question marks", () => {
+    expect(complete("入社後はどんな仕事をしたいですか？")).toBe(true);
+    expect(complete("入社後はどんな仕事をしたいですか")).toBe(true);
+    expect(complete("入社後はどんな仕事をしたいですかね？")).toBe(true);
+    expect(complete("入社後はどんな仕事をしたいでしょうか？")).toBe(true);
+    expect(complete("入社後はどんな仕事をしたいと思う？")).toBe(true);
+  });
+
+  it("treats soft endings as questions only together with a question word", () => {
+    expect(complete("チームで動くとき、どんな役割が多いのかな。")).toBe(true);
+    expect(complete("この点については、いかがでしょう。")).toBe(true);
+    expect(complete("なぜその研究テーマを選んだのか")).toBe(true);
+    expect(looksLikeInterviewQuestion("それは良い経験だったでしょう。")).toBe(
+      false,
+    );
+    expect(looksLikeInterviewQuestion("明日は晴れるといいかな。")).toBe(false);
+  });
+
+  it("treats indirect requests as complete questions", () => {
+    expect(complete("入社後にやりたいことを伺いたいんですが。")).toBe(true);
+    expect(complete("研究の内容を簡単に教えてほしいです")).toBe(true);
+    expect(complete("学生時代の経験についてお聞きしたいと思います。")).toBe(
+      true,
+    );
+    expect(complete("志望動機をお話しいただければと思います。")).toBe(true);
+    expect(complete("ご自身の強みをご紹介ください。")).toBe(true);
+    expect(complete("自己紹介をお願いできればと思います")).toBe(true);
+  });
+
+  it("does not take a speaker searching for words as a question", () => {
+    // 実機で、回答中の自分の言葉が質問として拾われた文。
+    expect(looksLikeInterviewQuestion("そうですね、趣味と言いますか、")).toBe(false);
+    expect(complete("そうですね、趣味と言いますか、")).toBe(false);
+    expect(complete("強みといいますか")).toBe(false);
+    expect(complete("やりがいというか。")).toBe(false);
+    expect(complete("何て言うんですかね")).toBe(false);
+    expect(isSubmittableTranscript("そうですね、趣味と言いますか、")).toBe(true);
+    // 続けて質問を言い切っていれば、質問として扱う。
+    expect(
+      complete("強みと言いますか、ご自身の得意なことを教えていただけますか。"),
+    ).toBe(true);
+    // 「と言いますと？」は深掘りの質問。
+    expect(complete("と言いますと？")).toBe(true);
+  });
+
+  it("ignores backchannels and fillers after the question", () => {
+    expect(complete("その経験の中で一番大変だったことは何ですかね、はい。")).toBe(
+      true,
+    );
+    expect(complete("志望動機を教えてください。うん。")).toBe(true);
+    expect(looksLikeInterviewQuestion("そうなんですか。")).toBe(false);
+    expect(looksLikeInterviewQuestion("ああ、そうですか。")).toBe(false);
+    expect(looksLikeInterviewQuestion("なるほど、そうでしたか")).toBe(false);
+    expect(looksLikeInterviewQuestion("へえ、本当ですか？")).toBe(false);
+  });
+
+  it("accepts short follow-up questions", () => {
+    expect(isSubmittableTranscript("具体的には？")).toBe(true);
+    expect(complete("具体的には？")).toBe(true);
+    expect(complete("なぜですか")).toBe(true);
+    expect(complete("例えば？")).toBe(true);
+    expect(complete("それはどうしてですかね。")).toBe(true);
+    expect(isShortFollowUpQuestion("具体的には？")).toBe(true);
+    expect(isShortFollowUpQuestion("学生時代に力を入れたことは何ですか")).toBe(
+      false,
+    );
+    // 短い断片は、これまでどおり質問として扱わない。
+    expect(isSubmittableTranscript("はい")).toBe(false);
+    expect(isSubmittableTranscript("えーっと")).toBe(false);
+    expect(looksLikeInterviewQuestion("そうですか")).toBe(false);
+  });
+
+  it("extracts the question when it ends without ですか", () => {
+    expect(
+      extractLikelyInterviewQuestion(
+        "ありがとうございます。では、その経験の中で一番大変だったことは何ですかね。",
+      ),
+    ).toBe("その経験の中で一番大変だったことは何ですかね。");
+    expect(
+      extractLikelyInterviewQuestion(
+        "なるほど、そうなんですか。もう少し詳しく聞かせてもらえませんか。",
+      ),
+    ).toBe("もう少し詳しく聞かせてもらえませんか。");
+  });
+
+  it("fixes the common 志望 mishearing before され", () => {
+    expect(normalizeTranscriptForSubmit("当社を死亡された理由は何でしょうか")).toBe(
+      "当社を志望された理由は何でしょうか",
     );
   });
 });

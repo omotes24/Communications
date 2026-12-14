@@ -56,21 +56,31 @@ type AnswerSource = NonNullable<AnswerWorkbenchProps["autoSource"]>;
 
 const publicAiProvider =
   process.env.NEXT_PUBLIC_AI_PROVIDER === "groq" ? "groq" : "openai";
+// 回答の生成だけ Mercury に切り替えているとき（サーバーの AI_TEXT_PROVIDER=mercury）の表示用。
+const publicTextProvider =
+  process.env.NEXT_PUBLIC_AI_TEXT_PROVIDER === "mercury"
+    ? "mercury"
+    : publicAiProvider;
 
 const answerModelOptions: Array<{
   mode: AnswerModelMode;
   label: string;
   description: string;
 }> =
-  publicAiProvider === "groq"
+  publicTextProvider === "mercury"
     ? [
-        { mode: "standard", label: "Groq 20B", description: "高速" },
-        { mode: "fermi", label: "Groq 120B", description: "高精度" },
+        { mode: "standard", label: "Mercury", description: "高速" },
+        { mode: "fermi", label: "Mercury", description: "高精度" },
       ]
-    : [
-        { mode: "standard", label: "5.6 Luna", description: "高速" },
-        { mode: "fermi", label: "5.6 Terra", description: "高精度" },
-      ];
+    : publicAiProvider === "groq"
+      ? [
+          { mode: "standard", label: "Groq 20B", description: "高速" },
+          { mode: "fermi", label: "Groq 120B", description: "高精度" },
+        ]
+      : [
+          { mode: "standard", label: "5.6 Luna", description: "高速" },
+          { mode: "fermi", label: "5.6 Terra", description: "高精度" },
+        ];
 
 const remoteAnswerDuplicateWindowMs = 60_000;
 

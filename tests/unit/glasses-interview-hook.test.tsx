@@ -1,0 +1,265 @@
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { TranscriptItem } from "@/components/audio/use-realtime-transcription";
+import { useGlassesInterview } from "@/components/glasses/use-glasses-interview";
+import { defaultStorage } from "@/lib/storage/browser-store";
+
+const draft = {
+  question: "学生時代に力を入れたことを教えてください。",
+  talkingPoints: ["結論", "経緯", "入社後"],
+  answer: "私が学生時代に最も力を入れたのは、検知システムの社会実装です。",
+  evidenceUsed: [],
+  missingInformation: [],
+  caution: null,
+};
+
+function jsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function sseResponse(): Response {
+  return new Response(
+    [
+      `event: partial\ndata: ${JSON.stringify({ answer: draft.answer.slice(0, 12) })}\n\n`,
+      `event: done\ndata: ${JSON.stringify({ draft })}\n\n`,
+    ].join(""),
+    { status: 200, headers: { "Content-Type": "text/event-stream" } },
+  );
+}
+
+function remoteItem(id: string, text: string): TranscriptItem {
+  return { id, source: "remote", text, final: true, createdAt: Date.now() };
+}
+
+type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void };
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+describe("glasses interview hook", () => {
+  let calls: string[];
+  let classifyGate: Deferred<Response>;
+  let answerSignal: AbortSignal | null;
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    vi.restoreAllMocks();
+    calls = [];
+    classifyGate = deferred<Response>();
+    answerSignal = null;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/storage") {
+        return jsonResponse({ storage: defaultStorage });
+      }
+      calls.push(url);
+      if (url === "/api/classify-question") {
+        return classifyGate.promise;
+      }
+      if (url === "/api/generate-answer") {
+        answerSignal = init?.signal ?? null;
+        return sseResponse();
+      }
+      return jsonResponse({});
+    });
+  });
+
+  async function renderWithItems(text: string) {
+    const view = renderHook(
+      ({ items }: { items: TranscriptItem[] }) =>
+        useGlassesInterview({ items, autoSubmit: true }),
+      { initialProps: { items: [] as TranscriptItem[] } },
+    );
+    await waitFor(() => expect(view.result.current.ready).toBe(true));
+    view.rerender({ items: [remoteItem("item-1", text)] });
+    return view;
+  }
+
+  function classification(isQuestion: boolean, question: string): Response {
+    return jsonResponse({
+      isQuestion,
+      confidence: 0.95,
+      question,
+      category: isQuestion ? "experience" : "other",
+      requiresPersonalExample: isQuestion,
+      reason: "",
+    });
+  }
+
+  it("starts the answer without waiting for the question check", async () => {
+    const view = await renderWithItems(
+      "その経験の中で一番大変だったことは何ですかね。",
+    );
+
+    // 判定がまだ返っていなくても、回答案の生成は始まっている。
+    await waitFor(() =>
+      expect(calls).toEqual(
+        expect.arrayContaining([
+          "/api/classify-question",
+          "/api/generate-answer",
+        ]),
+      ),
+    );
+    // 判定が返るまでは、画面にもグラスにも出さない。
+    expect(view.result.current.turns).toHaveLength(0);
+
+    await act(async () => {
+      classifyGate.resolve(
+        classification(true, "その経験の中で一番大変だったことは何ですか。"),
+      );
+    });
+    await waitFor(() => expect(view.result.current.turns).toHaveLength(1));
+    const turn = view.result.current.latestTurn;
+    expect(turn?.classifiedQuestion).toBe(
+      "その経験の中で一番大変だったことは何ですか。",
+    );
+    await waitFor(() =>
+      expect(view.result.current.latestTurn?.finalDraft?.answer).toBe(
+        draft.answer,
+      ),
+    );
+    view.unmount();
+  });
+
+  it("drops the turn and stops the answer when it is not a question", async () => {
+    const view = await renderWithItems("声は聞こえていますか。");
+    await waitFor(() => expect(calls).toContain("/api/generate-answer"));
+
+    await act(async () => {
+      classifyGate.resolve(classification(false, "声は聞こえていますか。"));
+    });
+    await waitFor(() => expect(answerSignal?.aborted).toBe(true));
+    expect(view.result.current.turns).toHaveLength(0);
+    expect(view.result.current.latestTurn).toBeNull();
+    view.unmount();
+  });
+
+  it("shows the turn anyway when the question check does not answer in time", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const view =
+        await renderWithItems("当社を志望された理由は何でしょうか。");
+      await waitFor(() => expect(calls).toContain("/api/generate-answer"));
+      expect(view.result.current.turns).toHaveLength(0);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2600);
+      });
+      await waitFor(() => expect(view.result.current.turns).toHaveLength(1));
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not treat a backchannel as a question at all", async () => {
+    const view = await renderWithItems("ああ、そうなんですか。");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls).toHaveLength(0);
+    expect(view.result.current.turns).toHaveLength(0);
+    view.unmount();
+  });
+
+  it("accepts a short follow-up question", async () => {
+    const view = await renderWithItems("具体的には？");
+    await waitFor(() => expect(calls).toContain("/api/generate-answer"));
+    await act(async () => {
+      classifyGate.resolve(classification(true, "具体的には？"));
+    });
+    await waitFor(() => expect(view.result.current.turns).toHaveLength(1));
+    view.unmount();
+  });
+});
+
+describe("glasses interview hook on a single audio stream", () => {
+  const followUp = "具体的にはどんな工夫をしましたか？";
+  let calls: string[];
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    vi.restoreAllMocks();
+    calls = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/storage") {
+        return jsonResponse({ storage: defaultStorage });
+      }
+      calls.push(url);
+      if (url === "/api/classify-question") {
+        const body = JSON.parse(String(init?.body)) as { transcript: string };
+        return jsonResponse({
+          isQuestion: true,
+          confidence: 0.95,
+          question: body.transcript,
+          category: "experience",
+          requiresPersonalExample: true,
+          reason: "",
+        });
+      }
+      if (url === "/api/generate-answer") {
+        return sseResponse();
+      }
+      return jsonResponse({});
+    });
+  });
+
+  it("follows the wearer reading the answer and still catches the next question", async () => {
+    // 相手の質問も、回答案を読み上げる自分の声も、同じ 1 本の文字起こしに入ってくる。
+    const base = Date.now();
+    const at = (id: string, text: string, afterMs: number): TranscriptItem => ({
+      id,
+      source: "remote",
+      text,
+      final: true,
+      createdAt: base + afterMs,
+    });
+    const view = renderHook(
+      ({ items }: { items: TranscriptItem[] }) =>
+        useGlassesInterview({ items, autoSubmit: true }),
+      { initialProps: { items: [] as TranscriptItem[] } },
+    );
+    await waitFor(() => expect(view.result.current.ready).toBe(true));
+
+    const question = at("q1", draft.question, 0);
+    view.rerender({ items: [question] });
+    await waitFor(() =>
+      expect(view.result.current.latestTurn?.finalDraft?.answer).toBe(
+        draft.answer,
+      ),
+    );
+    expect(view.result.current.turns).toHaveLength(1);
+    const callsAfterFirst = calls.length;
+
+    // 回答案を読み上げる声。質問としては扱わず、読み上げ位置の追跡に回す。
+    const reading = at("r1", "私が学生時代に最も力を入れたのは", 4_000);
+    view.rerender({ items: [reading, question] });
+    await waitFor(() =>
+      expect(view.result.current.ownReadingText).toContain(
+        "最も力を入れたのは",
+      ),
+    );
+    const readingEnd = at("r2", "検知システムの社会実装です。", 8_000);
+    view.rerender({ items: [readingEnd, reading, question] });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(calls.length).toBe(callsAfterFirst);
+    expect(view.result.current.turns).toHaveLength(1);
+
+    // 続けて相手が次の質問をする。
+    view.rerender({
+      items: [at("q2", followUp, 12_000), readingEnd, reading, question],
+    });
+    await waitFor(() => expect(view.result.current.turns).toHaveLength(2));
+    expect(view.result.current.latestTurn?.question).toBe(followUp);
+    view.unmount();
+  });
+});

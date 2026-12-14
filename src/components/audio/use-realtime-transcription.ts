@@ -33,6 +33,18 @@ type RealtimeSessionResponse = {
 
 type RealtimeTranscriptionOptions = {
   transcriptionDelay?: RealtimeTranscriptionDelay;
+  /**
+   * 音声の確定（input_audio_buffer.commit）の出し方。
+   * interval（既定）は一定間隔で確定する。manual は自動では確定せず、呼び出し側が
+   * 話の切れ目で commit() を呼ぶ。単語の途中で区切られないぶん、認識の精度が上がる。
+   */
+  commitMode?: "interval" | "manual";
+  /**
+   * 雑音抑制の指定。省くとサーバーの設定（既定は far_field）を使う。
+   * 1 本の音声に近くの大きな声と遠くの小さな声が混ざるときは "off" にする
+   * （far_field は、大きな声のあとの小さな声を消してしまう）。
+   */
+  noiseReduction?: "off" | "near_field" | "far_field";
 };
 
 const groqSegmentMs = 2800;
@@ -157,6 +169,7 @@ export function useRealtimeTranscription() {
       },
       body: JSON.stringify({
         transcriptionDelay: options.transcriptionDelay,
+        noiseReduction: options.noiseReduction,
       }),
     });
     if (!tokenResponse.ok) {
@@ -326,6 +339,9 @@ export function useRealtimeTranscription() {
       channelRef.current = channel;
 
       channel.addEventListener("open", () => {
+        if (options.commitMode === "manual") {
+          return;
+        }
         realtimeCommitIntervalRef.current = window.setInterval(() => {
           if (channel.readyState !== "open") {
             return;
@@ -437,5 +453,15 @@ export function useRealtimeTranscription() {
     }
   }
 
-  return { status, error, items, start, stop, setItems };
+  /** いままでに送った音声を 1 つの区切りとして確定する。送れたら true。 */
+  const commit = useCallback((): boolean => {
+    const channel = channelRef.current;
+    if (!channel || channel.readyState !== "open") {
+      return false;
+    }
+    channel.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+    return true;
+  }, []);
+
+  return { status, error, items, start, stop, setItems, commit };
 }

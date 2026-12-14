@@ -10,6 +10,7 @@ import {
   type TokenRateCard,
   type UsageParts,
 } from "@/lib/tokens/usage";
+import { isUnlimitedUsage } from "@/lib/tokens/usage-mode";
 
 const insufficientBalanceMessage =
   "トークン残高が不足しています。現在の残高をご確認ください。";
@@ -238,6 +239,22 @@ export async function reserveAiTokens({
   estimatedAmount: number;
   metadata?: Record<string, unknown>;
 }): Promise<TokenReservation> {
+  if (isUnlimitedUsage()) {
+    // 使い放題: 残高を見ず、予約もしない。利用の記録だけを、精算のときに残す。
+    return {
+      requestId,
+      operationId,
+      userId,
+      feature,
+      provider,
+      model,
+      rateCard: fallbackRateCardForModel(model),
+      reservedAmount: 0,
+      expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+      startedAt: Date.now(),
+    };
+  }
+
   const rateCard = await getRateCard(feature, model);
   const reservedAmount = Math.max(1, Math.ceil(estimatedAmount));
 
@@ -351,6 +368,21 @@ export async function settleAiTokens(
     status === "success" ? calculateAppTokens(usage, reservation.rateCard) : 0;
   const latencyMs = Date.now() - reservation.startedAt;
 
+  if (isUnlimitedUsage()) {
+    await recordUnlimitedUsage(reservation, {
+      input_tokens: usage.inputTokens ?? 0,
+      cached_input_tokens: usage.cachedInputTokens ?? 0,
+      output_tokens: usage.outputTokens ?? 0,
+      reasoning_tokens: usage.reasoningTokens ?? 0,
+      audio_seconds: usage.audioSeconds ?? 0,
+      web_search_calls: usage.webSearchCalls ?? 0,
+      calculated_app_tokens: actualAmount,
+      status,
+      latency_ms: latencyMs,
+    });
+    return;
+  }
+
   if (shouldUseMemoryTokenStore()) {
     const wallet = await getWalletBalance(reservation.userId);
     const stored = testReservations.get(reservation.requestId);
@@ -406,6 +438,15 @@ export async function releaseAiTokenReservation(
   reservation: TokenReservation,
   reason: string,
 ) {
+  if (isUnlimitedUsage()) {
+    await recordUnlimitedUsage(reservation, {
+      calculated_app_tokens: 0,
+      status: "released",
+      latency_ms: Date.now() - reservation.startedAt,
+    });
+    return;
+  }
+
   if (shouldUseMemoryTokenStore()) {
     const wallet = await getWalletBalance(reservation.userId);
     const stored = testReservations.get(reservation.requestId);
@@ -441,6 +482,34 @@ export async function releaseAiTokenReservation(
 
   if (error) {
     throw error;
+  }
+}
+
+/**
+ * 使い放題のときの利用記録。残高は動かさず、何をどれだけ使ったかだけを残す。
+ * 記録は補助なので、失敗しても利用は止めない。
+ */
+async function recordUnlimitedUsage(
+  reservation: TokenReservation,
+  fields: Record<string, string | number>,
+): Promise<void> {
+  if (!isTokenSystemConfigured()) {
+    return;
+  }
+  try {
+    await createSupabaseServiceClient()
+      .from("ai_usage_events")
+      .insert({
+        request_id: reservation.requestId,
+        operation_id: reservation.operationId,
+        user_id: reservation.userId,
+        feature: reservation.feature,
+        provider: reservation.provider,
+        model: reservation.model,
+        ...fields,
+      });
+  } catch {
+    // 記録できなくても、利用は続ける。
   }
 }
 

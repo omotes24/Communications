@@ -20,6 +20,19 @@ import {
 export const COMPANY_RESEARCH_MAX_OUTPUT_TOKENS = 6_000;
 export const INTERVIEW_LEARNING_MAX_OUTPUT_TOKENS = 3_000;
 
+/**
+ * API に渡す出力上限。上の 2 つは予約額の見積もりに使う出力量で、そのまま上限にすると
+ * 推論トークンの分だけ足りず、出力が途中で切れて JSON として読めなくなる
+ * （実測で企業調査は 5,961 / 6,000、学習メモは 2,675〜3,437 / 3,000 まで使っていた）。
+ * 見積もりは変えず、上限だけ余裕を持たせる。上限で切れたときは、呼び出し側が
+ * 上限を 2 倍にして 1 回やり直す。
+ *
+ * 学習メモは、推論が止まらず上限まで使い切ることがある。上限を大きくしすぎると
+ * そのぶん待たされるので、普段の量が収まる程度にとどめてやり直しに任せる。
+ */
+export const COMPANY_RESEARCH_OUTPUT_TOKEN_LIMIT = 16_000;
+export const INTERVIEW_LEARNING_OUTPUT_TOKEN_LIMIT = 5_000;
+
 const COMPANY_RESEARCH_INPUT_HEADROOM_TOKENS = 3_000;
 const INTERVIEW_LEARNING_INPUT_HEADROOM_TOKENS = 1_000;
 

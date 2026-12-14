@@ -14,14 +14,38 @@ import {
 
 export const dynamic = "force-dynamic";
 
-async function readRequestedTranscriptionDelay(
-  request: Request,
-): Promise<string | null> {
+/**
+ * prompt を受け付けなかった文字起こしモデル（gpt-realtime-whisper は 400 を返す）。
+ * 一度分かったら最初から prompt なしで作り、毎回の 1 往復（0.3〜0.9 秒）を省く。
+ */
+const modelsWithoutPrompt = new Set<string>();
+
+const noiseReductionModes = ["off", "near_field", "far_field"] as const;
+type NoiseReductionMode = (typeof noiseReductionModes)[number];
+
+/**
+ * 呼び出し側が選べる設定。noiseReduction は、グラスの面接画面が "off" を指定する。
+ * far_field の雑音抑制は、近くで大きな声（グラスをかけている本人）が入ったあと、遠くの
+ * 小さな声（相手）を消してしまい、文字起こしが空で返る（実 API で再現して確認）。
+ */
+async function readRequestedOptions(request: Request): Promise<{
+  transcriptionDelay: string | null;
+  noiseReduction: NoiseReductionMode | null;
+}> {
   const body = (await request.json().catch(() => null)) as {
     transcriptionDelay?: unknown;
+    noiseReduction?: unknown;
   } | null;
   const requestedDelay = body?.transcriptionDelay;
-  return isRealtimeTranscriptionDelay(requestedDelay) ? requestedDelay : null;
+  const requestedNoiseReduction = noiseReductionModes.find(
+    (mode) => mode === body?.noiseReduction,
+  );
+  return {
+    transcriptionDelay: isRealtimeTranscriptionDelay(requestedDelay)
+      ? requestedDelay
+      : null,
+    noiseReduction: requestedNoiseReduction ?? null,
+  };
 }
 
 export async function POST(request: Request): Promise<Response> {
@@ -32,8 +56,8 @@ export async function POST(request: Request): Promise<Response> {
 
   try {
     const env = getServerEnv();
-    const requestedTranscriptionDelay =
-      await readRequestedTranscriptionDelay(request);
+    const requested = await readRequestedOptions(request);
+    const requestedTranscriptionDelay = requested.transcriptionDelay;
     const reservedSeconds = Number(
       process.env.APP_REALTIME_SESSION_RESERVATION_SECONDS ?? 180,
     );
@@ -47,10 +71,10 @@ export async function POST(request: Request): Promise<Response> {
           }
         : {}),
     };
+    const noiseReduction =
+      requested.noiseReduction ?? env.OPENAI_AUDIO_NOISE_REDUCTION;
     const noiseReductionConfig =
-      env.OPENAI_AUDIO_NOISE_REDUCTION === "off"
-        ? null
-        : { type: env.OPENAI_AUDIO_NOISE_REDUCTION };
+      noiseReduction === "off" ? null : { type: noiseReduction };
     const { requestId, operationId } = createRequestIds(request);
     const reservation = await reserveAiTokens({
       userId: auth.user.id,
@@ -115,9 +139,13 @@ export async function POST(request: Request): Promise<Response> {
             },
           }),
         });
-      let response = await createClientSecret({ includePrompt: true });
-      if (!response.ok) {
+      const tryPrompt = !modelsWithoutPrompt.has(env.TRANSCRIPTION_MODEL);
+      let response = await createClientSecret({ includePrompt: tryPrompt });
+      if (!response.ok && tryPrompt) {
         response = await createClientSecret({ includePrompt: false });
+        if (response.ok) {
+          modelsWithoutPrompt.add(env.TRANSCRIPTION_MODEL);
+        }
       }
 
       if (!response.ok) {

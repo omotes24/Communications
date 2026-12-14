@@ -333,7 +333,7 @@ export function AdminAnalyticsDashboard() {
     <div className="pb-10 text-[var(--foreground)]">
       <header className="mb-4">
         <p className="mb-1.5 text-xs font-bold uppercase tracking-[0.35px] text-[var(--accent-text)]">
-          Yell for You 1.3
+          Yell for You 1.5
         </p>
         <h1 className="text-[28px] font-extrabold leading-8 tracking-[-1.05px] text-[var(--foreground)]">
           Webアクセス分析

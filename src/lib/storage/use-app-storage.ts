@@ -6,6 +6,7 @@ import {
   addSessionRecord,
   APP_STORAGE_EVENT,
   clearAppStorage,
+  clearLearning,
   defaultStorage,
   deleteGroupDiscussionSession,
   getActiveCompany,
@@ -13,6 +14,7 @@ import {
   getActiveProfile,
   getActiveProfiles,
   LOCAL_STORAGE_IMPORT_STATUS_KEY,
+  removeCompanyLearnings,
   saveAppStorage,
   saveLearning,
   setActiveCompany,
@@ -85,7 +87,7 @@ export function useAppStorage() {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(next),
-    });
+    }).catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -219,8 +221,7 @@ export function useAppStorage() {
             current.activeCompanyId === id
               ? (current.companies.find((item) => item.id !== id)?.id ?? null)
               : current.activeCompanyId,
-          learning:
-            current.learning?.companyId === id ? null : current.learning,
+          ...removeCompanyLearnings(current, id),
         }));
       },
       saveSession(record: SessionRecord) {
@@ -236,7 +237,7 @@ export function useAppStorage() {
         commit((current) => saveLearning(current, learning));
       },
       clearLearning() {
-        commit((current) => ({ ...current, learning: null }));
+        commit((current) => clearLearning(current));
       },
       deleteSession(id: string) {
         commit((current) => ({
@@ -267,7 +268,7 @@ export function useAppStorage() {
               storage: defaultStorage,
               allowEmptyOverwrite: true,
             }),
-          });
+          }).catch(() => undefined);
         }
       },
     }),

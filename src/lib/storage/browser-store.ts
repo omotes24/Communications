@@ -27,6 +27,7 @@ export const defaultStorage: AppStorage = {
   history: [],
   groupDiscussionSessions: [],
   learning: null,
+  learnings: [],
   privacy: {
     saveHistoryByDefault: false,
   },
@@ -235,7 +236,23 @@ export function setActiveCompany(
     activeCompanyId && !storage.selectedCompanyIds.includes(activeCompanyId)
       ? [...storage.selectedCompanyIds, activeCompanyId]
       : storage.selectedCompanyIds;
-  return { ...storage, activeCompanyId, selectedCompanyIds };
+  // 会社を切り替えたら、その会社で以前に作った面接前学習を呼び戻す。
+  const learnings = archiveLearning(storage.learnings, storage.learning);
+  const preferredLanguage = storage.learning?.language ?? "ja";
+  const companyLearnings = activeCompanyId
+    ? learnings.filter((item) => item.companyId === activeCompanyId)
+    : [];
+  const learning =
+    companyLearnings.find((item) => item.language === preferredLanguage) ??
+    companyLearnings[0] ??
+    storage.learning;
+  return {
+    ...storage,
+    activeCompanyId,
+    selectedCompanyIds,
+    learning,
+    learnings,
+  };
 }
 
 export function setSelectedCompanies(
@@ -380,9 +397,89 @@ export function deleteGroupDiscussionSession(
   };
 }
 
+function isSameLearningSlot(
+  left: PreInterviewLearning,
+  right: PreInterviewLearning,
+): boolean {
+  return left.companyId === right.companyId && left.language === right.language;
+}
+
+/** 会社と言語の組ごとに 1 件だけ持つ。会社に紐づかない学習は保存しない。 */
+function upsertLearning(
+  learnings: PreInterviewLearning[],
+  learning: PreInterviewLearning,
+): PreInterviewLearning[] {
+  if (!learning.companyId) {
+    return learnings;
+  }
+  return [
+    ...learnings.filter((item) => !isSameLearningSlot(item, learning)),
+    learning,
+  ];
+}
+
+/** 以前の形式（learning が 1 件だけ）のデータを、会社ごとの一覧に取り込む。 */
+function archiveLearning(
+  learnings: PreInterviewLearning[],
+  learning: PreInterviewLearning | null,
+): PreInterviewLearning[] {
+  if (
+    !learning?.companyId ||
+    learnings.some((item) => isSameLearningSlot(item, learning))
+  ) {
+    return learnings;
+  }
+  return [...learnings, learning];
+}
+
+export function findLearning(
+  storage: AppStorage,
+  companyId: string | null,
+  language: PreInterviewLearning["language"] = "ja",
+): PreInterviewLearning | null {
+  if (!companyId) {
+    return null;
+  }
+  const matches = (item: PreInterviewLearning) =>
+    item.companyId === companyId && item.language === language;
+  return (
+    storage.learnings.find(matches) ??
+    (storage.learning && matches(storage.learning) ? storage.learning : null)
+  );
+}
+
 export function saveLearning(
   storage: AppStorage,
   learning: PreInterviewLearning,
 ): AppStorage {
-  return { ...storage, learning };
+  return {
+    ...storage,
+    learning,
+    learnings: upsertLearning(
+      archiveLearning(storage.learnings, storage.learning),
+      learning,
+    ),
+  };
+}
+
+export function clearLearning(storage: AppStorage): AppStorage {
+  const current = storage.learning;
+  return {
+    ...storage,
+    learning: null,
+    learnings: current
+      ? storage.learnings.filter((item) => !isSameLearningSlot(item, current))
+      : storage.learnings,
+  };
+}
+
+export function removeCompanyLearnings(
+  storage: AppStorage,
+  companyId: string,
+): Pick<AppStorage, "learning" | "learnings"> {
+  return {
+    learning:
+      storage.learning?.companyId === companyId ? null : storage.learning,
+    learnings: storage.learnings.filter((item) => item.companyId !== companyId),
+  };
 }

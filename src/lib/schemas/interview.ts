@@ -289,6 +289,8 @@ export const appStorageSchema = z.object({
     .array(groupDiscussionSessionRecordSchema)
     .default([]),
   learning: preInterviewLearningSchema.nullable().default(null),
+  // 会社ごとの面接前学習。learning は「いま選んでいる会社」のぶんを指す。
+  learnings: z.array(preInterviewLearningSchema).default([]),
   privacy: z.object({
     saveHistoryByDefault: z.boolean(),
   }),

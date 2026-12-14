@@ -3,6 +3,7 @@ import type { ResponseInput } from "openai/resources/responses/responses";
 import { z } from "zod";
 
 import { requireApiUser } from "@/lib/auth/server";
+import { generateMercuryStructured } from "@/lib/ai/mercury";
 import { createOpenAIClient } from "@/lib/openai/client";
 import { getServerEnv } from "@/lib/openai/env";
 import {
@@ -201,7 +202,7 @@ export async function POST(request: Request): Promise<Response> {
       requestId,
       operationId,
       feature: "solve-question",
-      provider: env.AI_PROVIDER,
+      provider: env.TEXT_PROVIDER,
       model,
       estimatedAmount: adjustTextReservationForModel(
         model,
@@ -227,6 +228,59 @@ export async function POST(request: Request): Promise<Response> {
       const client = createOpenAIClient({ timeoutMs: 85_000 });
       let usageParts: UsageParts = {};
       let extractedVisualContext: string | undefined;
+
+      if (env.TEXT_PROVIDER === "mercury") {
+        // Mercury は画像入力の対応が不明なため、図表の読み取りだけは
+        // OpenAI（AI_PROVIDER 側）で行い、解答本体を Mercury で生成する。
+        if (body.question.visualImageDataUrl && env.AI_PROVIDER === "openai") {
+          const visualResponse = await client.responses.parse(
+            {
+              model: env.OPENAI_QUESTION_SOLVER_MODEL,
+              instructions: VISUAL_EXTRACTION_INSTRUCTIONS,
+              input: buildVisualExtractionOpenAIInput(body),
+              text: {
+                format: zodTextFormat(
+                  visualExtractionSchema,
+                  "visual_extraction",
+                ),
+              },
+              store: false,
+            },
+            { signal: request.signal },
+          );
+          usageParts = addUsageParts(
+            usageParts,
+            extractOpenAIUsage(visualResponse),
+          );
+          if (visualResponse.output_parsed) {
+            extractedVisualContext = formatVisualExtraction(
+              visualResponse.output_parsed,
+            );
+          }
+        }
+
+        const response = await generateMercuryStructured({
+          env,
+          model,
+          instructions: QUESTION_SOLVER_INSTRUCTIONS,
+          input: buildQuestionSolverInput(body, { extractedVisualContext }),
+          schema: solvedQuestionSchema,
+          name: "solved_question",
+          signal: request.signal,
+          timeoutMs: 85_000,
+        });
+        if (!response.output_parsed) {
+          await releaseAiTokenReservation(reservation, "parse_failed");
+          return jsonWithCors(
+            request,
+            { error: "解答JSONの解析に失敗しました。" },
+            { status: 502 },
+          );
+        }
+        usageParts = addUsageParts(usageParts, extractOpenAIUsage(response));
+        await settleAiTokens(reservation, usageParts);
+        return jsonWithCors(request, response.output_parsed);
+      }
 
       if (env.OPENAI_BASE_URL) {
         // OpenAI互換ゲートウェイ（マルチモーダル前提）では視覚抽出の別呼び出しを

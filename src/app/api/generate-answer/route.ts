@@ -1,6 +1,8 @@
 import { zodTextFormat } from "openai/helpers/zod";
 
 import { requireApiUser } from "@/lib/auth/server";
+import { completeAnswerDraft } from "@/lib/ai/complete-answer-draft";
+import { answerHedgeAfterMs, streamMercuryStructured } from "@/lib/ai/mercury";
 import { createOpenAIClient } from "@/lib/openai/client";
 import { getServerEnv } from "@/lib/openai/env";
 import { extractPartialAnswer } from "@/lib/openai/partial-json";
@@ -38,7 +40,7 @@ function resolveAnswerModel(
   if (mode !== "fermi") {
     return env.FAST_ANSWER_MODEL;
   }
-  if (env.AI_PROVIDER === "groq") {
+  if (env.TEXT_PROVIDER === "groq" || env.TEXT_PROVIDER === "mercury") {
     return env.ANSWER_MODEL;
   }
   return env.RESEARCH_MODEL;
@@ -78,7 +80,7 @@ export async function POST(request: Request): Promise<Response> {
       requestId,
       operationId,
       feature: "generate-answer",
-      provider: env.AI_PROVIDER,
+      provider: env.TEXT_PROVIDER,
       model,
       estimatedAmount: estimateReservedAnswerTokens(model, body),
     });
@@ -110,6 +112,41 @@ export async function POST(request: Request): Promise<Response> {
             inputTokens: Math.ceil(JSON.stringify(body).length / 3),
             outputTokens: Math.ceil(draft.answer.length / 3),
           });
+          send("done", {
+            draft,
+            length: validateAnswerLength(draft.answer, body.answerLengthTarget),
+          });
+          controller.close();
+          return;
+        }
+
+        if (env.TEXT_PROVIDER === "mercury") {
+          const result = await streamMercuryStructured(
+            {
+              env,
+              model,
+              instructions: buildAnswerInstructions(body.answerLanguage),
+              input: buildAnswerInput(body),
+              schema: answerDraftSchema,
+              name: "answer_draft",
+              // フェルミ推定は精度優先、通常回答は速度優先。
+              speed: body.answerModelMode === "fermi" ? "standard" : "fast",
+              // 面接中の回答案は、本文の出始めが止まったら 2 本目を並行して出す。
+              hedgeAfterMs:
+                body.answerModelMode === "fermi"
+                  ? undefined
+                  : answerHedgeAfterMs,
+              // 付記の途中で出力が終わっても、本文が揃っていれば出し直さない。
+              salvage: completeAnswerDraft,
+              signal: request.signal,
+            },
+            (buffer) => send("partial", extractPartialAnswer(buffer)),
+          );
+          if (!result.output_parsed) {
+            throw new Error("回答案の解析に失敗しました");
+          }
+          const draft = result.output_parsed;
+          await settleAiTokens(reservation, extractOpenAIUsage(result));
           send("done", {
             draft,
             length: validateAnswerLength(draft.answer, body.answerLengthTarget),

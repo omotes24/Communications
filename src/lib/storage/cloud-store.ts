@@ -11,16 +11,13 @@ import { defaultStorage } from "@/lib/storage/browser-store";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
 const storageSelect = {
-  profiles:
-    "id, display_name, created_at, updated_at",
-  personalSlots:
-    "id, name, content, excluded_content, created_at, updated_at",
+  profiles: "id, display_name, created_at, updated_at",
+  personalSlots: "id, name, content, excluded_content, created_at, updated_at",
   companySlots:
     "id, company_name, website_url, recruitment_url, course_name, source_content, research_summary, detailed_notes, jobtrack_catalog_ref, created_at, updated_at",
   sessions:
     "id, company_slot_id, title, started_at, ended_at, explicitly_saved, created_at, updated_at",
-  messages:
-    "id, session_id, role, message_type, content, model, created_at",
+  messages: "id, session_id, role, message_type, content, model, created_at",
 };
 
 export async function loadCloudStorage(userId: string): Promise<{
@@ -29,46 +26,40 @@ export async function loadCloudStorage(userId: string): Promise<{
   importedLocalStorage: boolean;
 }> {
   const supabase = createSupabaseServiceClient();
-  const [
-    personalSlots,
-    companySlots,
-    sessions,
-    messages,
-    settings,
-    imports,
-  ] = await Promise.all([
-    supabase
-      .from("personal_slots")
-      .select(storageSelect.personalSlots)
-      .eq("user_id", userId)
-      .order("created_at", { ascending: true }),
-    supabase
-      .from("company_slots")
-      .select(storageSelect.companySlots)
-      .eq("user_id", userId)
-      .order("created_at", { ascending: true }),
-    supabase
-      .from("interview_sessions")
-      .select(storageSelect.sessions)
-      .eq("user_id", userId)
-      .order("created_at", { ascending: false })
-      .limit(50),
-    supabase
-      .from("interview_messages")
-      .select(storageSelect.messages)
-      .eq("user_id", userId)
-      .order("created_at", { ascending: true }),
-    supabase
-      .from("user_settings")
-      .select("settings")
-      .eq("user_id", userId)
-      .maybeSingle(),
-    supabase
-      .from("local_storage_imports")
-      .select("id")
-      .eq("user_id", userId)
-      .limit(1),
-  ]);
+  const [personalSlots, companySlots, sessions, messages, settings, imports] =
+    await Promise.all([
+      supabase
+        .from("personal_slots")
+        .select(storageSelect.personalSlots)
+        .eq("user_id", userId)
+        .order("created_at", { ascending: true }),
+      supabase
+        .from("company_slots")
+        .select(storageSelect.companySlots)
+        .eq("user_id", userId)
+        .order("created_at", { ascending: true }),
+      supabase
+        .from("interview_sessions")
+        .select(storageSelect.sessions)
+        .eq("user_id", userId)
+        .order("created_at", { ascending: false })
+        .limit(50),
+      supabase
+        .from("interview_messages")
+        .select(storageSelect.messages)
+        .eq("user_id", userId)
+        .order("created_at", { ascending: true }),
+      supabase
+        .from("user_settings")
+        .select("settings")
+        .eq("user_id", userId)
+        .maybeSingle(),
+      supabase
+        .from("local_storage_imports")
+        .select("id")
+        .eq("user_id", userId)
+        .limit(1),
+    ]);
 
   for (const result of [
     personalSlots,
@@ -157,19 +148,17 @@ export async function saveCloudStorage(
     ? parsed.companies
     : mergeById(parsed.companies, existing?.storage.companies ?? []);
 
-  const { error: profileError } = await supabase
-    .from("profiles")
-    .upsert(
-      {
-        user_id: userId,
-        display_name:
-          parsed.profiles.find((profile) => profile.id === parsed.activeProfileId)
-            ?.label ??
-          parsed.profiles[0]?.label ??
-          "",
-      },
-      { onConflict: "user_id" },
-    );
+  const { error: profileError } = await supabase.from("profiles").upsert(
+    {
+      user_id: userId,
+      display_name:
+        parsed.profiles.find((profile) => profile.id === parsed.activeProfileId)
+          ?.label ??
+        parsed.profiles[0]?.label ??
+        "",
+    },
+    { onConflict: "user_id" },
+  );
   if (profileError) {
     throw profileError;
   }
@@ -291,6 +280,7 @@ export async function saveCloudStorage(
         selectedCompanyIds: parsed.selectedCompanyIds,
         groupDiscussionSessions: parsed.groupDiscussionSessions,
         learning: parsed.learning,
+        learnings: parsed.learnings,
         privacy: parsed.privacy,
       },
     },
@@ -396,12 +386,14 @@ function toHistory(
       const question =
         messages.find(
           (message) =>
-            message.session_id === sessionId && message.message_type === "question",
+            message.session_id === sessionId &&
+            message.message_type === "question",
         )?.content ?? "";
       const rawAnswer =
         messages.find(
           (message) =>
-            message.session_id === sessionId && message.message_type === "answer",
+            message.session_id === sessionId &&
+            message.message_type === "answer",
         )?.content ?? "";
       const answerPayload = parseAnswerPayload(String(rawAnswer));
       return {
@@ -418,7 +410,9 @@ function toHistory(
     .map((record) => appStorageSchema.shape.history.element.parse(record));
 }
 
-function parseAnswerPayload(value: string): Omit<SessionRecord, "id" | "question" | "createdAt"> {
+function parseAnswerPayload(
+  value: string,
+): Omit<SessionRecord, "id" | "question" | "createdAt"> {
   try {
     const parsed = JSON.parse(value) as Partial<SessionRecord>;
     return {

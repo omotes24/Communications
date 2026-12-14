@@ -16,8 +16,29 @@ const enabledBooleanEnvSchema = z
 const defaultCompanyIntelligenceResearchModel = "gpt-5.6-terra";
 const miniModelPattern = /(?:^|[-_.])mini(?:$|[-_.])/;
 
+// Inception の API は instant / low / medium / high を受け付ける。
+// Vercel AI Gateway 経由（MERCURY_BASE_URL が ai-gateway.vercel.sh）では instant が通らず、
+// none / minimal / low / medium / high / xhigh / max を受け付ける。経由先に合う値を設定する。
+const mercuryReasoningEffortSchema = z.enum([
+  "instant",
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+export type MercuryReasoningEffort = z.infer<
+  typeof mercuryReasoningEffortSchema
+>;
+
 const serverEnvSchema = z.object({
+  // 文字起こし・リアルタイム音声・Web検索付き企業調査のプロバイダ。
   AI_PROVIDER: z.enum(["openai", "groq"]).default("openai"),
+  // テキスト生成（回答・分類・GD・解答など）のプロバイダ。未設定なら AI_PROVIDER と同じ。
+  AI_TEXT_PROVIDER: z.enum(["openai", "groq", "mercury"]).optional(),
   AI_MOCK_MODE: booleanEnvSchema,
   OPENAI_API_KEY: z.string().trim().min(1).optional(),
   OPENAI_BASE_URL: z.string().trim().url().optional(),
@@ -49,11 +70,25 @@ const serverEnvSchema = z.object({
   GROQ_FAST_ANSWER_MODEL: z.string().default("openai/gpt-oss-20b"),
   GROQ_ANSWER_MODEL: z.string().default("openai/gpt-oss-120b"),
   GROQ_RESEARCH_MODEL: z.string().default("groq/compound"),
+  MERCURY_API_KEY: z.string().trim().min(1).optional(),
+  MERCURY_BASE_URL: z
+    .string()
+    .trim()
+    .url()
+    .default("https://api.inceptionlabs.ai/v1"),
+  MERCURY_FAST_MODEL: z.string().default("mercury-3"),
+  MERCURY_MODEL: z.string().default("mercury-3"),
+  MERCURY_FAST_REASONING_EFFORT:
+    mercuryReasoningEffortSchema.default("instant"),
+  MERCURY_REASONING_EFFORT: mercuryReasoningEffortSchema.default("medium"),
 });
 
 type RawServerEnv = z.infer<typeof serverEnvSchema>;
 
+export type TextProvider = "openai" | "groq" | "mercury";
+
 export type ServerEnv = RawServerEnv & {
+  TEXT_PROVIDER: TextProvider;
   TRANSCRIPTION_MODEL: string;
   CLASSIFIER_MODEL: string;
   FAST_ANSWER_MODEL: string;
@@ -98,7 +133,36 @@ export function getServerEnv(): ServerEnv {
     GROQ_FAST_ANSWER_MODEL: process.env.GROQ_FAST_ANSWER_MODEL,
     GROQ_ANSWER_MODEL: process.env.GROQ_ANSWER_MODEL,
     GROQ_RESEARCH_MODEL: process.env.GROQ_RESEARCH_MODEL,
+    AI_TEXT_PROVIDER: process.env.AI_TEXT_PROVIDER || undefined,
+    MERCURY_API_KEY: process.env.MERCURY_API_KEY,
+    MERCURY_BASE_URL: process.env.MERCURY_BASE_URL || undefined,
+    MERCURY_FAST_MODEL: process.env.MERCURY_FAST_MODEL || undefined,
+    MERCURY_MODEL: process.env.MERCURY_MODEL || undefined,
+    MERCURY_FAST_REASONING_EFFORT:
+      process.env.MERCURY_FAST_REASONING_EFFORT || undefined,
+    MERCURY_REASONING_EFFORT: process.env.MERCURY_REASONING_EFFORT || undefined,
   });
+  const textProvider: TextProvider =
+    parsed.AI_TEXT_PROVIDER ?? parsed.AI_PROVIDER;
+  const resolved = resolveProviderModels(parsed);
+  if (textProvider !== "mercury") {
+    return { ...resolved, TEXT_PROVIDER: textProvider };
+  }
+  return {
+    ...resolved,
+    TEXT_PROVIDER: textProvider,
+    CLASSIFIER_MODEL: parsed.MERCURY_FAST_MODEL,
+    FAST_ANSWER_MODEL: parsed.MERCURY_FAST_MODEL,
+    ANSWER_MODEL: parsed.MERCURY_MODEL,
+    INTERVIEW_LEARNING_MODEL: parsed.MERCURY_MODEL,
+    QUESTION_SOLVER_MODEL: parsed.MERCURY_MODEL,
+    GROUP_DISCUSSION_MODEL: parsed.MERCURY_MODEL,
+  };
+}
+
+function resolveProviderModels(
+  parsed: RawServerEnv,
+): Omit<ServerEnv, "TEXT_PROVIDER"> {
   return {
     ...parsed,
     AI_MOCK_MODE: parsed.AI_MOCK_MODE || parsed.OPENAI_MOCK_MODE,
@@ -158,7 +222,17 @@ export function assertOpenAIKey(env: ServerEnv): string {
   return assertProviderKey(env);
 }
 
+export function assertMercuryKey(env: ServerEnv): string {
+  if (!env.MERCURY_API_KEY) {
+    throw new Error("MERCURY_API_KEY が設定されていません");
+  }
+  return env.MERCURY_API_KEY;
+}
+
 export function structuredOutputModel(env: ServerEnv): string {
+  if (env.TEXT_PROVIDER === "mercury") {
+    return env.ANSWER_MODEL;
+  }
   return env.AI_PROVIDER === "groq" ? env.ANSWER_MODEL : env.RESEARCH_MODEL;
 }
 

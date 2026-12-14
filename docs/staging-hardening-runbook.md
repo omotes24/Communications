@@ -2,7 +2,7 @@
 
 ## 最終アプリ名とBundle ID候補
 
-- App name: `Yell for You 1.3`
+- App name: `Yell for You 1.5`
 - iOS Bundle ID候補: `jp.omotes.yellforyou`
 - Android applicationId候補: `jp.omotes.yellforyou`
 - Web production domain: `https://www.yell-for-you.jp`
@@ -13,8 +13,8 @@ Capacitor、iOS、Android、Apple In-App Purchase、Google Play Billingはこの
 ## 人間が先に行う設定
 
 1. Supabase projectを2つ作成します。
-   - `Yell for You 1.3 Staging`
-   - `Yell for You 1.3 Production`
+   - `Yell for You 1.5 Staging`
+   - `Yell for You 1.5 Production`
 2. 認証メール用SMTPを契約・設定します。
    - 推奨候補: Resend、Postmark、Amazon SES
    - Supabase標準メール配信のまま一般公開しないでください。
@@ -38,7 +38,7 @@ Capacitor、iOS、Android、Apple In-App Purchase、Google Play Billingはこの
 ```env
 NEXT_PUBLIC_SUPABASE_URL=<staging url>
 NEXT_PUBLIC_SUPABASE_ANON_KEY=<staging anon key>
-NEXT_PUBLIC_APP_NAME=Yell for You 1.3
+NEXT_PUBLIC_APP_NAME=Yell for You 1.5
 NEXT_PUBLIC_SITE_URL=<staging workers.dev url>
 NEXT_PUBLIC_PRODUCT_ANALYTICS_ENABLED=true
 SUPABASE_SERVICE_ROLE_KEY=<staging service role key>
@@ -75,7 +75,7 @@ Production専用値を登録します。`ADMIN_USER_IDS` は単一オーナー�
 ```env
 NEXT_PUBLIC_SUPABASE_URL=<production url>
 NEXT_PUBLIC_SUPABASE_ANON_KEY=<production anon key>
-NEXT_PUBLIC_APP_NAME=Yell for You 1.3
+NEXT_PUBLIC_APP_NAME=Yell for You 1.5
 NEXT_PUBLIC_SITE_URL=https://www.yell-for-you.jp
 NEXT_PUBLIC_PRODUCT_ANALYTICS_ENABLED=true
 SUPABASE_SERVICE_ROLE_KEY=<production service role key>

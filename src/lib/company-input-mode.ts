@@ -30,8 +30,7 @@ export function getCompanyInputCopy(mode = getCompanyInputMode()) {
   return {
     label: "社風・採用情報・URL・特筆事項など(詳細)",
     shortLabel: "社風・採用情報・URL",
-    description:
-      "社風・採用情報・URL・特筆事項などを詳しく登録するほど、AIが自分スロットと組み合わせて精度の高い面接前メモを作成します。",
+    description: "",
     homeLead:
       "事前学習した自分の情報、会社名、社風・採用情報、志望コースをもとに、",
     setupFlow:

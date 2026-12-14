@@ -1,6 +1,6 @@
 # Cloudflare Workers移行・本番デプロイ手順
 
-Yell for You 1.3は、Next.jsをOpenNextで変換してCloudflare Workersへデプロイします。
+Yell for You 1.5は、Next.jsをOpenNextで変換してCloudflare Workersへデプロイします。
 いきなり `www.yell-for-you.jp` を切り替えず、Stagingの `workers.dev` で検証してから
 Production Workerへcustom domainを割り当てます。
 

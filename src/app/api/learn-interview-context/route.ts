@@ -2,6 +2,7 @@ import { zodTextFormat } from "openai/helpers/zod";
 import { z } from "zod";
 
 import { requireApiUser } from "@/lib/auth/server";
+import { generateMercuryStructured } from "@/lib/ai/mercury";
 import { createOpenAIClient } from "@/lib/openai/client";
 import { getServerEnv } from "@/lib/openai/env";
 import {
@@ -15,7 +16,7 @@ import {
 } from "@/lib/schemas/interview";
 import {
   estimateLearningTokens,
-  INTERVIEW_LEARNING_MAX_OUTPUT_TOKENS,
+  INTERVIEW_LEARNING_OUTPUT_TOKEN_LIMIT,
 } from "@/lib/tokens/ai-estimates";
 import {
   createRequestIds,
@@ -56,7 +57,7 @@ export async function POST(request: Request): Promise<Response> {
       requestId,
       operationId,
       feature: "learn-interview-context",
-      provider: env.AI_PROVIDER,
+      provider: env.TEXT_PROVIDER,
       model,
       estimatedAmount: estimateLearningTokens(body),
     });
@@ -93,6 +94,27 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     try {
+      if (env.TEXT_PROVIDER === "mercury") {
+        const response = await generateMercuryStructured({
+          env,
+          model,
+          instructions: buildInterviewLearningInstructions(
+            body.learningLanguage,
+          ),
+          input: buildInterviewLearningInput(body),
+          maxOutputTokens: INTERVIEW_LEARNING_OUTPUT_TOKEN_LIMIT,
+          schema: learnInterviewContextOutputSchema,
+          name: "interview_learning",
+          signal: request.signal,
+        });
+        if (!response.output_parsed) {
+          await releaseAiTokenReservation(reservation, "parse_failed");
+          return jsonError("面接前学習メモの解析に失敗しました", 502);
+        }
+        await settleAiTokens(reservation, extractOpenAIUsage(response));
+        return Response.json(response.output_parsed);
+      }
+
       const client = createOpenAIClient();
       if (env.OPENAI_BASE_URL) {
         const response = await client.chat.completions.create(
@@ -110,7 +132,7 @@ export async function POST(request: Request): Promise<Response> {
                 content: buildInterviewLearningInput(body),
               },
             ],
-            max_completion_tokens: INTERVIEW_LEARNING_MAX_OUTPUT_TOKENS,
+            max_completion_tokens: INTERVIEW_LEARNING_OUTPUT_TOKEN_LIMIT,
           },
           { signal: request.signal },
         );
@@ -126,32 +148,45 @@ export async function POST(request: Request): Promise<Response> {
         return Response.json(parsed);
       }
 
-      const response = await client.responses.parse(
-        {
-          model,
-          instructions: buildInterviewLearningInstructions(
-            body.learningLanguage,
-          ),
-          input: buildInterviewLearningInput(body),
-          max_output_tokens: INTERVIEW_LEARNING_MAX_OUTPUT_TOKENS,
-          text: {
-            format: zodTextFormat(
-              learnInterviewContextOutputSchema,
-              "interview_learning",
+      // responses.parse は、出力が上限で切れると JSON.parse の例外（Unterminated string in
+      // JSON …）をそのまま投げる。create で受けて、切れていたら上限を 2 倍にして 1 回だけやり直す。
+      const requestLearning = (maxOutputTokens: number) =>
+        client.responses.create(
+          {
+            model,
+            instructions: buildInterviewLearningInstructions(
+              body.learningLanguage,
             ),
+            input: buildInterviewLearningInput(body),
+            max_output_tokens: maxOutputTokens,
+            text: {
+              format: zodTextFormat(
+                learnInterviewContextOutputSchema,
+                "interview_learning",
+              ),
+            },
+            store: false,
           },
-          store: false,
-        },
-        { signal: request.signal },
+          { signal: request.signal },
+        );
+      let response = await requestLearning(
+        INTERVIEW_LEARNING_OUTPUT_TOKEN_LIMIT,
       );
+      let learned = parseLearningOutput(response.output_text);
+      if (learned === null && response.status === "incomplete") {
+        response = await requestLearning(
+          INTERVIEW_LEARNING_OUTPUT_TOKEN_LIMIT * 2,
+        );
+        learned = parseLearningOutput(response.output_text);
+      }
 
-      if (!response.output_parsed) {
+      if (!learned) {
         await releaseAiTokenReservation(reservation, "parse_failed");
         return jsonError("面接前学習メモの解析に失敗しました", 502);
       }
 
       await settleAiTokens(reservation, extractOpenAIUsage(response));
-      return Response.json(response.output_parsed);
+      return Response.json(learned);
     } catch (error) {
       await releaseAiTokenReservation(reservation, "api_failed");
       throw error;
@@ -161,6 +196,20 @@ export async function POST(request: Request): Promise<Response> {
       return jsonError(error.message, error.status);
     }
     return jsonError(toPublicError(error), 400);
+  }
+}
+
+/** 途中で切れた出力は JSON が閉じていないので、読めなければ null を返す。 */
+function parseLearningOutput(
+  text: string,
+): z.infer<typeof learnInterviewContextOutputSchema> | null {
+  try {
+    const result = learnInterviewContextOutputSchema.safeParse(
+      JSON.parse(text),
+    );
+    return result.success ? result.data : null;
+  } catch {
+    return null;
   }
 }
 

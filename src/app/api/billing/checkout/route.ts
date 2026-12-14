@@ -5,6 +5,7 @@ import { createStripeClient } from "@/lib/billing/stripe";
 import { getBillingPlan } from "@/lib/billing/plans";
 import { jsonError, toPublicError } from "@/lib/privacy/logging";
 import { requireSupabaseServiceRoleKey } from "@/lib/supabase/server-config";
+import { isUnlimitedUsage } from "@/lib/tokens/usage-mode";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -17,6 +18,11 @@ export async function POST(request: Request): Promise<Response> {
   const auth = await requireApiUser();
   if (!auth.ok) {
     return auth.response;
+  }
+
+  if (isUnlimitedUsage()) {
+    // 使い放題のあいだは、使い道のないトークンを買わせない。
+    return jsonError("現在は使い放題のため、トークンの購入は不要です。", 409);
   }
 
   try {
@@ -58,7 +64,7 @@ export async function POST(request: Request): Promise<Response> {
             currency: "jpy",
             unit_amount: plan.amountJpy,
             product_data: {
-              name: `Yell for You 1.3 ${plan.name} tokens`,
+              name: `Yell for You 1.5 ${plan.name} tokens`,
               description: `${plan.tokenAmount.toLocaleString()} app tokens`,
             },
           },

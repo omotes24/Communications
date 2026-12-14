@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Brain, Building2, CheckCircle2, Loader2, X } from "lucide-react";
 
+import { readApiJson, toClientErrorMessage } from "@/lib/api/read-api-json";
 import { useAppStorage } from "@/lib/storage/use-app-storage";
 import { cn } from "@/lib/utils";
 
@@ -68,11 +69,10 @@ export function PreInterviewLearningPanel({
           learningLanguage,
         }),
       });
-      if (!response.ok) {
-        const data = (await response.json()) as { error?: string };
-        throw new Error(data.error ?? "面接前学習に失敗しました");
-      }
-      const data = (await response.json()) as {
+      const data = (await readApiJson(
+        response,
+        "面接前学習に失敗しました",
+      )) as {
         brief: string;
         keyPoints: string[];
         caution: string | null;
@@ -89,9 +89,7 @@ export function PreInterviewLearningPanel({
           : "理解しました。以後の回答案にこの理解メモを使います。",
       );
     } catch (error) {
-      setStatus(
-        error instanceof Error ? error.message : "面接前学習に失敗しました",
-      );
+      setStatus(toClientErrorMessage(error, "面接前学習に失敗しました"));
     } finally {
       setLoading(false);
     }

@@ -1,4 +1,4 @@
-# Yell for You 1.3 Multi-user Setup
+# Yell for You 1.5 Multi-user Setup
 
 ## Supabase
 
@@ -20,7 +20,7 @@ Cloudflare WorkerのVariables and Secretsに次を設定します。秘密値は
 ```env
 NEXT_PUBLIC_SUPABASE_URL=
 NEXT_PUBLIC_SUPABASE_ANON_KEY=
-NEXT_PUBLIC_APP_NAME=Yell for You 1.3
+NEXT_PUBLIC_APP_NAME=Yell for You 1.5
 SUPABASE_SERVICE_ROLE_KEY=
 
 AI_PROVIDER=openai

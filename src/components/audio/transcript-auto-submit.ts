@@ -12,24 +12,73 @@ const minimumContainedFingerprintLength = 8;
 const minimumSimilarFingerprintLength = 18;
 const minimumSharedSuffixFingerprintLength = 12;
 const fingerprintSimilarityThreshold = 0.84;
+// 質問の言い方は「〜ですか？」に限らない。疑問符が付かない文字起こしも多いので、
+// 文末の形そのもので判定する。
+//   丁寧体: ですか / ますか / でしたか / ましたか / でしょうか
+//   否定疑問: ませんか / ませんでしたか
+//   言い切らない形: ですかね / でしょうかね / ますかね（後ろに ね・な が付く）
+//   普通体: だろうか / かしら
+const questionEndingSource =
+  "(?:(?:です|ます|でした|ました|ません|ませんでした|でしょう|だろう)か|かしら)";
+const questionEndingTailSource = "(?:ね|ねえ|ねぇ|な|なあ|なぁ)?";
+const sentenceEndSource = "[。.!！?？\\s]*$";
 const directQuestionPatterns = [
   /[?？]/,
-  /(?:ですか|ますか|でしょうか|ましたか|ありますか|できますか|なりますか|いましたか)/,
+  new RegExp(questionEndingSource),
 ];
 const completeQuestionEndPatterns = [
   /[?？]\s*$/,
-  /(?:ですか|ますか|でしょうか|ましたか|ありますか|できますか|なりますか|いましたか)[。.!！?？\s]*$/,
-  /(?:教えて|聞かせて|話して|説明して|述べて|挙げて|推定して|見積もって|考えて|答えて)(?:みて)?(?:ください|下さい)[。.!！?？\s]*$/,
-  /(?:お願いします|お願いいたします)[。.!！?？\s]*$/,
+  new RegExp(
+    `${questionEndingSource}${questionEndingTailSource}${sentenceEndSource}`,
+  ),
+  // 依頼の形（〜してください、〜していただけますか は上の ますか に含まれる）。
+  new RegExp(
+    `(?:教えて|聞かせて|話して|説明して|述べて|挙げて|推定して|見積もって|考えて|答えて|紹介して|伝えて|語って|お話し|お聞かせ|お答え|お教え|ご説明|ご紹介|ご回答)(?:みて|いただいて|もらって)?(?:ください|下さい)(?:ね|ませ)?${sentenceEndSource}`,
+  ),
+  new RegExp(
+    `(?:お願いします|お願いいたします|お願い致します|お願いしたいです|お願いできれば(?:と思います)?)${sentenceEndSource}`,
+  ),
+  // 遠回しな依頼（〜を伺いたいんですが、〜を教えてほしいです、〜いただければと思います）。
+  new RegExp(
+    `(?:ほしい|欲しい|もらいたい|いただきたい|頂きたい|伺いたい|お伺いしたい|お聞きしたい|聞きたい|知りたい|お尋ねしたい)(?:です|んです|のです|なと思います|と思います|と思っています|と思いまして)?(?:が|けど|けれど|けれども)?${sentenceEndSource}`,
+  ),
+  new RegExp(
+    `(?:いただけれ|頂けれ|もらえれ)ば(?:と思います|幸いです|助かります|嬉しいです|うれしいです)?${sentenceEndSource}`,
+  ),
+];
+// 「のか」「かな」「でしょう」で終わる問いかけ（どんな役割が多いのかな、いかがでしょう）。
+// 言い切りの文も同じ形で終わるので、疑問詞と一緒に出たときだけ質問として扱う。
+const softQuestionEndPattern = new RegExp(
+  `(?:のか${questionEndingTailSource}|かな(?:あ|ぁ)?|(?:でしょう|だろう)(?:ね|な)?)${sentenceEndSource}`,
+);
+const interrogativePatterns = [
+  /(?:なぜ|どうして|どのよう|どんな|何を|何が|何で|どう(?![ぞもせ])|なに)/,
+  /(?:いかが|どちら|どれ|どのくらい|どこ|いつ(?![もか])|誰|だれ|いくつ|いくら|何(?:です|でしょ|だ|か|に|と|の))/,
 ];
 const askVerbPatterns = [
-  /(?:教えて|聞かせて|話して|説明して|伺っても|お聞かせ|お話し|お伺い|述べて|挙げて|推定して|推定してみて|見積もって|考えて|答えて)/,
-  /(?:お願いします|お願いいたします)/,
+  /(?:教えて|聞かせて|話して|説明して|伺っても|お聞かせ|お話し|お伺い|述べて|挙げて|推定して|推定してみて|見積もって|考えて|答えて|紹介して|伝えて|語って|お答え|お教え|ご説明|ご紹介|ご回答)/,
+  /(?:伺いたい|お聞きしたい|聞きたい|知りたい|お尋ねしたい)/,
+  /(?:お願いします|お願いいたします|お願い致します|お願いしたい|お願いできれば)/,
 ];
 const reasoningCuePatterns = [
   /(?:なぜ|どうして|どのよう|どんな|何を|何が|何で|理由|きっかけ|どう|なに)/,
+  /(?:いかが|どちら|どれ|どのくらい|いくつ|いくら)/,
   /(?:比べて|比較して|選ばれた|選んだ|志望|応募|入社|貢献|活かせる|活かしたい|生きる|活きる)/,
 ];
+// 文末のあとに付く相づちやつなぎ（〜ですかね、はい。／〜教えてください。うん。）。
+// 質問が言い終わっているかを見るときは、これを外してから文末を調べる。
+const trailingFillerPattern =
+  /(?:[、,。.!！\s]*(?:はい|ええ|うん|えー|えーと|えっと|あの|まあ|どうぞ))+[。.!！\s]*$/;
+// 相づちとしての「そうですか」などは、形は質問でも答えを求めていない。
+const backchannelPattern =
+  /^(?:(?:あ|ああ|あー|へえ|へぇ|へー|ふーん|ほう|なるほど)[、,。\s]*)*(?:そう(?:なん)?(?:です|でした)か(?:ね)?|そうだったんですか|本当ですか|ほんとう?ですか|なるほど(?:です)?ね?)[。.!！?？\s]*$/;
+// 言葉を探すときの「〜と言いますか」「〜というか」は、形は質問でも問いかけではない
+// （例: そうですね、趣味と言いますか、…）。文末がこの形なら質問として扱わない。
+const hedgeEndingPattern =
+  /(?:と|って|て)(?:言|い|申)(?:いますか|いましょうか|うんですか|うのですか|うか)(?:ね|な)?[、,。.!！?？\s]*$/;
+// 短い深掘り（具体的には？／なぜですか／例えば？）。文字数は足りなくても質問として扱う。
+const shortFollowUpPattern =
+  /^(?:(?:で|それで|じゃあ|では|ちなみに)[、,\s]*)?(?:それは|それって|その|具体的には|例えば|たとえば|他には|ほかには|というと|と言いますと|というのは|なぜ|どうして|なんで|どう|どんな|何|誰|いつ|どこ|どれ|どちら|いくら|いくつ)[^。！？?？]{0,10}(?:[?？]+|(?:です|ます|でした|ました|でしょう)か(?:ね)?[。.!！?？]*)$/;
 const topicCuePatterns = [
   /(?:自己紹介|自己PR|自己ピーアール|志望動機|ガクチカ|学生時代|経験|実績|強み|弱み|長所|短所)/,
   /(?:挫折|苦労|研究|リーダー|チーム|困難|失敗|成功|学んだこと|取り組み|課題|工夫|役割|成果)/,
@@ -68,11 +117,11 @@ const nonInterviewMetaPatterns = [
 
 export function normalizeCommonTranscriptErrors(text: string): string {
   return text
-    .replace(/脂肪(?=(?:理由|動機|して|し|する|職))/g, "志望")
+    .replace(/脂肪(?=(?:理由|動機|して|し|する|され|職))/g, "志望")
     .replace(/死亡(?=(?:理由|動機))/g, "志望")
     .replace(/死望(?=(?:理由|動機))/g, "志望")
     .replace(/志亡(?=(?:理由|動機))/g, "志望")
-    .replace(/死亡(?=(?:して|し|する|職))/g, "志望")
+    .replace(/死亡(?=(?:して|し|する|され|職))/g, "志望")
     .replace(/黒\s*(?=した(?:点|ところ)|した地点)/g, "苦労");
 }
 
@@ -86,8 +135,20 @@ export function normalizeTranscriptForSubmit(text: string): string {
     .trim();
 }
 
+export function isShortFollowUpQuestion(text: string): boolean {
+  const normalized = normalizeTranscriptForSubmit(text);
+  return (
+    normalized.length < minimumTranscriptLength &&
+    shortFollowUpPattern.test(normalized)
+  );
+}
+
 export function isSubmittableTranscript(text: string): boolean {
-  return normalizeTranscriptForSubmit(text).length >= minimumTranscriptLength;
+  const normalized = normalizeTranscriptForSubmit(text);
+  return (
+    normalized.length >= minimumTranscriptLength ||
+    shortFollowUpPattern.test(normalized)
+  );
 }
 
 function hasDirectQuestionCue(text: string): boolean {
@@ -95,7 +156,37 @@ function hasDirectQuestionCue(text: string): boolean {
 }
 
 function looksLikeNonInterviewMeta(text: string): boolean {
-  return nonInterviewMetaPatterns.some((pattern) => pattern.test(text));
+  return (
+    backchannelPattern.test(text) ||
+    hedgeEndingPattern.test(text) ||
+    nonInterviewMetaPatterns.some((pattern) => pattern.test(text))
+  );
+}
+
+function hasSoftQuestionEnd(text: string): boolean {
+  return (
+    softQuestionEndPattern.test(text) &&
+    interrogativePatterns.some((pattern) => pattern.test(text))
+  );
+}
+
+function endsLikeCompleteQuestion(text: string): boolean {
+  if (hedgeEndingPattern.test(text)) {
+    return false;
+  }
+  return (
+    completeQuestionEndPatterns.some((pattern) => pattern.test(text)) ||
+    hasSoftQuestionEnd(text)
+  );
+}
+
+/** 質問として言い終わった形で終わっているか。文末の相づちは外して調べる。 */
+function hasCompleteQuestionEnd(text: string): boolean {
+  if (endsLikeCompleteQuestion(text)) {
+    return true;
+  }
+  const withoutFiller = text.replace(trailingFillerPattern, "");
+  return withoutFiller !== text && endsLikeCompleteQuestion(withoutFiller);
 }
 
 function questionCueScore(text: string): number {
@@ -113,7 +204,7 @@ function questionCueScore(text: string): number {
 }
 
 function hasCompleteAskWithQuestionCue(text: string): boolean {
-  if (!completeQuestionEndPatterns.some((pattern) => pattern.test(text))) {
+  if (!hasCompleteQuestionEnd(text)) {
     return false;
   }
   return (
@@ -136,7 +227,8 @@ export function looksLikeInterviewQuestion(text: string): boolean {
   return (
     hasDirectQuestionCue(normalized) ||
     questionCueScore(normalized) >= 3 ||
-    hasCompleteAskWithQuestionCue(normalized)
+    hasCompleteAskWithQuestionCue(normalized) ||
+    hasSoftQuestionEnd(normalized)
   );
 }
 
@@ -145,7 +237,7 @@ export function looksCompleteInterviewQuestion(text: string): boolean {
   if (!looksLikeInterviewQuestion(normalized)) {
     return false;
   }
-  return completeQuestionEndPatterns.some((pattern) => pattern.test(normalized));
+  return hasCompleteQuestionEnd(normalized);
 }
 
 function trimLeadingFiller(text: string): string {
@@ -248,25 +340,27 @@ function createQuestionCandidates(text: string): string[] {
   const sentences = splitTranscriptIntoSentences(text);
   const targets =
     sentences.length > 0 ? sentences : [normalizeTranscriptForSubmit(text)];
+  // 文の途中から切り出す候補は、短すぎるものを捨てる（「…何ですかね」の「何ですかね」だけを
+  // 質問として拾わないため）。短い深掘りは、1 文まるごとのときだけ質問として扱う。
+  const pushSlice = (slice: string) => {
+    const candidate = trimLeadingFiller(slice);
+    if (candidate.length >= minimumTranscriptLength) {
+      candidates.push(candidate);
+    }
+  };
 
   for (const sentence of targets) {
     candidates.push(sentence);
     for (const startIndex of findQuestionStartIndexes(sentence)) {
-      candidates.push(
-        trimLeadingFiller(
-          sentence.slice(findQuestionCandidateStart(sentence, startIndex)),
-        ),
+      pushSlice(
+        sentence.slice(findQuestionCandidateStart(sentence, startIndex)),
       );
     }
   }
 
   if (sentences.length <= 1) {
     for (const startIndex of findQuestionStartIndexes(text)) {
-      candidates.push(
-        trimLeadingFiller(
-          text.slice(findQuestionCandidateStart(text, startIndex)),
-        ),
-      );
+      pushSlice(text.slice(findQuestionCandidateStart(text, startIndex)));
     }
   }
 

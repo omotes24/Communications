@@ -142,23 +142,27 @@ export function extractOpenAIUsage(value: unknown): UsageParts {
   }
 
   const record = usage as Record<string, unknown>;
-  const inputDetails =
-    typeof record.input_tokens_details === "object" &&
-    record.input_tokens_details !== null
-      ? (record.input_tokens_details as Record<string, unknown>)
-      : {};
-  const outputDetails =
-    typeof record.output_tokens_details === "object" &&
-    record.output_tokens_details !== null
-      ? (record.output_tokens_details as Record<string, unknown>)
-      : {};
+  // Responses API は input_tokens / output_tokens、Chat Completions
+  // （Mercury など OpenAI 互換 API）は prompt_tokens / completion_tokens を返す。
+  const inputDetails = toRecord(
+    record.input_tokens_details ?? record.prompt_tokens_details,
+  );
+  const outputDetails = toRecord(
+    record.output_tokens_details ?? record.completion_tokens_details,
+  );
 
   return {
-    inputTokens: toNumber(record.input_tokens),
+    inputTokens: toNumber(record.input_tokens ?? record.prompt_tokens),
     cachedInputTokens: toNumber(inputDetails.cached_tokens),
-    outputTokens: toNumber(record.output_tokens),
+    outputTokens: toNumber(record.output_tokens ?? record.completion_tokens),
     reasoningTokens: toNumber(outputDetails.reasoning_tokens),
   };
+}
+
+function toRecord(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : {};
 }
 
 function toNumber(value: unknown): number {
