@@ -70,6 +70,28 @@ describe("transcript auto submit helpers", () => {
         createTranscriptSubmitFingerprint("弱みを教えてください。"),
       ),
     ).toBe(false);
+    // 丁寧な結びが同じだけの、別の質問は同じとみなさない。
+    expect(
+      areSimilarTranscriptSubmitFingerprints(
+        createTranscriptSubmitFingerprint(
+          "まず初めに、ちょっと自己紹介簡単にいただいてもよろしいですか？",
+        ),
+        createTranscriptSubmitFingerprint(
+          "まずはじめに学生時代一番頑張ったことを一言でお話いただいてもよろしいですか？",
+        ),
+      ),
+    ).toBe(false);
+    // 結びの前まで同じなら、同じ質問（頭の聞き違いだけが違う）。
+    expect(
+      areSimilarTranscriptSubmitFingerprints(
+        createTranscriptSubmitFingerprint(
+          "では学生時代一番頑張ったことを一言でお話いただいてもよろしいですか？",
+        ),
+        createTranscriptSubmitFingerprint(
+          "学生自体一番頑張ったことを一言でお話いただいてもよろしいですか",
+        ),
+      ),
+    ).toBe(true);
 
     const now = Date.now();
     const fingerprints = new Map([[fullQuestion, now]]);
@@ -286,6 +308,28 @@ describe("question endings beyond ですか", () => {
     expect(complete("志望動機をお話しいただければと思います。")).toBe(true);
     expect(complete("ご自身の強みをご紹介ください。")).toBe(true);
     expect(complete("自己紹介をお願いできればと思います")).toBe(true);
+    // 実際の面接動画で聞いた言い方。
+    expect(
+      complete("入社後に挑戦したいことを伺いたいなと思うんですけれども"),
+    ).toBe(true);
+    expect(
+      complete(
+        "当社にご入社されたとして、キャリアプランをお持ちでいらっしゃるのかなと思うんですけれども",
+      ),
+    ).toBe(true);
+    expect(
+      complete(
+        "当社に入社されたとして、キャリアプランをお持ちなのかなと思うんですけども",
+      ),
+    ).toBe(true);
+    // 「〜いただけますか」の「か」が文字起こしで落ちたもの。
+    expect(complete("当社に興味を持ったきっかけを教えていただけます")).toBe(
+      true,
+    );
+    // 話題の手がかりがない「〜かなと思うんです」は質問にしない。
+    expect(looksLikeInterviewQuestion("それでいいかなと思うんですけど")).toBe(
+      false,
+    );
   });
 
   it("does not take a speaker searching for words as a question", () => {

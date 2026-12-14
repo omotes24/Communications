@@ -445,6 +445,39 @@ describe("API routes in mock mode", () => {
     expect(body.session.audio.input.turn_detection).toBeNull();
   });
 
+  it("sends interview keywords to gpt-live-transcribe", async () => {
+    process.env.AI_MOCK_MODE = "false";
+    process.env.AI_PROVIDER = "openai";
+    process.env.OPENAI_API_KEY = "test-openai-key";
+    process.env.OPENAI_TRANSCRIPTION_MODEL = "gpt-live-transcribe";
+    delete process.env.OPENAI_TRANSCRIPTION_DELAY;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ value: "ephemeral-token" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    const response = await realtimeSession(
+      new Request("http://localhost/api/realtime-session", {
+        method: "POST",
+        body: JSON.stringify({ transcriptionDelay: "low" }),
+      }),
+    );
+
+    expect(response.ok).toBe(true);
+    const [, init] = fetchMock.mock.calls[0] ?? [];
+    const transcription = JSON.parse(String(init?.body)).session.audio.input
+      .transcription;
+    expect(transcription).toMatchObject({
+      model: "gpt-live-transcribe",
+      languages: ["ja"],
+      delay: "low",
+      keywords: expect.arrayContaining(["自己PR", "志望動機"]),
+    });
+    expect(transcription).not.toHaveProperty("language");
+  });
+
   it("passes explicit realtime transcription tuning to OpenAI", async () => {
     process.env.AI_MOCK_MODE = "false";
     process.env.AI_PROVIDER = "openai";

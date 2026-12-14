@@ -45,6 +45,32 @@ const modelSpecificFallbackRates: Array<{
   cachedInputTokenMultiplier: number;
   outputTokenMultiplier: number;
 }> = [
+  // GPT-6（OpenAI の標準料金 × 0.12。gpt-6-luna と gpt-6.1-terra は、回答案で使う
+  // Fast モードの料金（標準の 2 倍）で数える）。
+  {
+    model: "gpt-6-luna",
+    inputTokenMultiplier: 0.024,
+    cachedInputTokenMultiplier: 0.0024,
+    outputTokenMultiplier: 0.12,
+  },
+  {
+    model: "gpt-6.1-terra",
+    inputTokenMultiplier: 0.24,
+    cachedInputTokenMultiplier: 0.012,
+    outputTokenMultiplier: 1.2,
+  },
+  {
+    model: "gpt-6.2-sol",
+    inputTokenMultiplier: 0.24,
+    cachedInputTokenMultiplier: 0.012,
+    outputTokenMultiplier: 1.2,
+  },
+  {
+    model: "gpt-6.3-astra",
+    inputTokenMultiplier: 0.96,
+    cachedInputTokenMultiplier: 0.048,
+    outputTokenMultiplier: 4.8,
+  },
   {
     model: "gpt-5.6-luna",
     inputTokenMultiplier: 0.12,

@@ -102,17 +102,36 @@ export class VoiceActivityDetector {
 export const utteranceCommitTuning = {
   /**
    * 声が止んでから確定を送るまでの間（ミリ秒）。文の途中の短い間で区切ると、区切りごとに
-   * 句点が付いて質問文が分かれてしまうので、言い終わりとみなせる長さを待つ。
+   * 句点が付いて質問文が分かれてしまうので、言い終わりとみなせる長さを待つ。面接官は質問の
+   * 終わり（「〜ございますか」）の前で 0.7〜0.9 秒ほど間をあけることがあり、そこで切ると
+   * 質問の終わりだけが短い断片になって、文字起こしが崩れる（実際の面接動画で確かめた）。
    */
-  endPauseMs: 650,
+  endPauseMs: 1_000,
+  /**
+   * 文字起こしの途中経過が言いかけ（「〜と言われ」「〜ないときって」）で終わっているときは、
+   * 声が止んでからこの時間まで確定を待つ。面接官は質問の終わり（「ますか」）を小さな声で、
+   * 間をあけて言うことがあり、先に区切ると終わりだけが短い断片になって文字にならない。
+   */
+  maxEndPauseMs: 2_000,
+  /**
+   * 文字起こしの途中経過が句点や疑問符で終わっているときは、声が止んでこの時間で区切る。
+   * 「ありがとうございます。」のあとに続けて質問が来ると、同じ区切りの中の質問の部分を
+   * 文字起こしが落とすことがあるため、言い終わった文はすぐ区切って、次の文を新しい区切りにする。
+   * 質問の終わりも早く確定するので、回答案が早く出る。
+   */
+  minEndPauseMs: 600,
   /** 最後の声がストリームに出終わってから、確定を送るまでに置く余裕（送信の遅れのぶん）。 */
   sendMarginMs: 250,
-  /** 話が続いているとき、この長さを超えたら次の息継ぎで区切る。 */
-  softMaxUtteranceMs: 9_000,
+  /**
+   * 話が続いているとき、この長さを超えたら次の息継ぎで区切る。面接官の質問は前置きを含めて
+   * 10 秒を超えることが多く、短いと「〜ありますか」の「か」の手前で切れて、質問の終わりが
+   * 次の区切りに回る（短い断片は文字起こしが空で返り、質問として検知できない）。
+   */
+  softMaxUtteranceMs: 15_000,
   /** 息継ぎとみなす無音の長さ。 */
   breathMs: 300,
   /** 息継ぎがなくても、この長さで必ず区切る。 */
-  hardMaxUtteranceMs: 14_000,
+  hardMaxUtteranceMs: 20_000,
   /**
    * 声の検出が「声あり」のまま戻らなくなったときの区切りの間隔。雑音が大きく揺れる場所で
    * 起こりうる。息継ぎのないまま hardMaxUtteranceMs に達したらそうなったとみなし、次に
@@ -128,6 +147,34 @@ export const utteranceCommitTuning = {
 
 export type CommitReason = "utterance" | "long" | "idle" | "stuck" | "switch";
 
+/** 文字起こしの途中経過が、言い終わった形で終わっているか（句点、「です」「ますか」など）。 */
+const finishedTextPattern =
+  /(?:[。？?！!]|です|ます|ました|でした|ません|ください|でしょう|か|かね|ね|よ|わ)$/;
+
+/** 途中経過が句点・疑問符・感嘆符で終わっているか（文字起こしが文の終わりと判断した）。 */
+export function endsWithSentenceMark(text: string): boolean {
+  return /[。？?！!]$/.test(text.replace(/[\s　]+$/g, ""));
+}
+
+/** 途中経過が言いかけで終わっているか。まだ文字が届いていないときは false。 */
+export function looksUnfinishedText(text: string): boolean {
+  const trimmed = text.replace(/[\s　]+$/g, "");
+  return trimmed.length > 0 && !finishedTextPattern.test(trimmed);
+}
+
+export type UtteranceCommitterOptions = {
+  /**
+   * 言い終わりで区切る前に呼ぶ。true を返すと、声が止んでから maxEndPauseMs までは区切らずに
+   * 待つ（いまの発話の文字起こしが言いかけで終わっているとき）。
+   */
+  holdEnd?: () => boolean;
+  /**
+   * 言い終わりで区切る前に呼ぶ。true を返すと、声が止んで minEndPauseMs たったところで区切る
+   * （いまの発話の文字起こしが文の終わりで終わっているとき）。
+   */
+  endEarly?: () => boolean;
+};
+
 /** 1 本の音声ストリームについて、いつ確定を送るかを決める。 */
 export class UtteranceCommitter {
   private hasAudio = false;
@@ -136,9 +183,16 @@ export class UtteranceCommitter {
   private lastSpeechPlayedUntilMs = 0;
   private lastCommitMs: number;
   private detectorStuck = false;
+  /** 文の途中だったので、長い発話を息継ぎで切らずに待ったか。 */
+  private heldBreath = false;
 
-  constructor(nowMs = 0) {
+  private readonly holdEnd: (() => boolean) | null;
+  private readonly endEarly: (() => boolean) | null;
+
+  constructor(nowMs = 0, options: UtteranceCommitterOptions = {}) {
     this.lastCommitMs = nowMs;
+    this.holdEnd = options.holdEnd ?? null;
+    this.endEarly = options.endEarly ?? null;
   }
 
   /**
@@ -180,7 +234,24 @@ export class UtteranceCommitter {
     const flushed =
       nowMs >=
       this.lastSpeechPlayedUntilMs + utteranceCommitTuning.sendMarginMs;
+    if (
+      this.endEarly &&
+      pauseMs >= utteranceCommitTuning.minEndPauseMs &&
+      pauseMs < utteranceCommitTuning.endPauseMs &&
+      flushed &&
+      this.endEarly()
+    ) {
+      this.detectorStuck = false;
+      return this.commit("utterance", nowMs);
+    }
     if (pauseMs >= utteranceCommitTuning.endPauseMs && flushed) {
+      if (
+        this.holdEnd &&
+        pauseMs < utteranceCommitTuning.maxEndPauseMs &&
+        this.holdEnd()
+      ) {
+        return null;
+      }
       this.detectorStuck = false;
       return this.commit("utterance", nowMs);
     }
@@ -191,7 +262,8 @@ export class UtteranceCommitter {
         : null;
     }
     if (spokenMs >= utteranceCommitTuning.hardMaxUtteranceMs) {
-      this.detectorStuck = true;
+      // 息継ぎがあったのに文の途中だったから待ったのなら、検出は働いている。
+      this.detectorStuck = !this.heldBreath;
       return this.commit("long", nowMs);
     }
     if (
@@ -199,6 +271,13 @@ export class UtteranceCommitter {
       pauseMs >= utteranceCommitTuning.breathMs &&
       flushed
     ) {
+      // 文の途中（「〜必要があると」）の息継ぎでは切らず、文の切れ目の息継ぎまで待つ。
+      // 実際の面接動画で、長い前置きの質問がここで切れ、結び（「思いますか」）だけの
+      // 短い区切りが文字にならなかった。
+      if (this.holdEnd && this.holdEnd()) {
+        this.heldBreath = true;
+        return null;
+      }
       return this.commit("long", nowMs);
     }
     return null;
@@ -220,6 +299,7 @@ export class UtteranceCommitter {
   /** 次の区切りを数え始める。検出が戻らなくなっているかどうかは持ち越す。 */
   private restart(nowMs: number): void {
     this.hasAudio = false;
+    this.heldBreath = false;
     this.speechStartMs = null;
     this.lastSpeechHeardMs = 0;
     this.lastSpeechPlayedUntilMs = 0;

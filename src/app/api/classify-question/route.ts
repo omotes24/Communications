@@ -4,6 +4,7 @@ import { requireApiUser } from "@/lib/auth/server";
 import { generateMercuryStructured } from "@/lib/ai/mercury";
 import { createOpenAIClient } from "@/lib/openai/client";
 import { getServerEnv } from "@/lib/openai/env";
+import { fastReasoningOptions } from "@/lib/openai/model-options";
 import {
   QUESTION_CLASSIFIER_INSTRUCTIONS,
   buildQuestionClassifierInput,
@@ -81,6 +82,7 @@ export async function POST(request: Request): Promise<Response> {
                 model: env.CLASSIFIER_MODEL,
                 instructions: QUESTION_CLASSIFIER_INSTRUCTIONS,
                 input: buildQuestionClassifierInput(body),
+                ...fastReasoningOptions(env, env.CLASSIFIER_MODEL),
                 text: {
                   format: zodTextFormat(
                     questionClassificationSchema,

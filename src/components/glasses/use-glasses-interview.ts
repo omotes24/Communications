@@ -35,10 +35,22 @@ import {
   buildPrompterScript,
   matchSpokenPosition,
 } from "@/lib/glasses/prompter";
+import { buildCueQuestion, topicOverlap } from "@/lib/glasses/question-cue";
 import { findLearning } from "@/lib/storage/browser-store";
 import { useAppStorage } from "@/lib/storage/use-app-storage";
 
-export type GlassesTurnSource = "remote-audio" | "manual";
+/**
+ * remote-audio: 面接官の発話から検知した質問。manual: 手で入れた質問。
+ * self-cue: 本人が「挫折、そうですね」のように話題を言い直して出した質問。
+ */
+export type GlassesTurnSource = "remote-audio" | "manual" | "self-cue";
+
+/** 本人の言い直しを受け付けた結果。 */
+export type QuestionCueResult =
+  | "submitted"
+  | "duplicate"
+  | "cooldown"
+  | "not-ready";
 
 export type GlassesTurn = {
   id: string;
@@ -54,6 +66,8 @@ export type GlassesTurn = {
   createdAt: number;
   /** 質問かどうかの判定を待っている間は true。画面にもグラスにも出さない。 */
   pending: boolean;
+  /** 本人の言い直しから出した質問なら、その話題。 */
+  cueTopic: string | null;
 };
 
 type AnswerContext = {
@@ -76,6 +90,24 @@ const conversationContextTurns = 6;
 const classifyGateTimeoutMs = 2500;
 /** 自分の読み上げかどうかを確かめる、直近の発話の数。 */
 const ownReadingCheckItems = 6;
+/** 話題がこの割合以上重なれば、同じ質問とみなす（topicOverlap）。 */
+const cueSameTopicOverlap = 0.5;
+/** 同じ話題の質問がこの時間内に出ていれば、本人の言い直しで出し直さない。 */
+const cueDuplicateWindowMs = 20_000;
+/**
+ * 言い直しで質問を出したあと、この時間は次の言い直しを受け付けない。続けて答え始めた
+ * 「そうですね、〇〇と言いますか」を、別の話題の言い直しと取り違えないため。
+ */
+const cueCooldownMs = 10_000;
+/** 質問の文に使う面接官の発話は、この時間内に聞き取れたものに限る。 */
+const cueRemoteTextWindowMs = 25_000;
+/**
+ * 本人が言い直したあと、この時間は面接官の発話から質問を出さない。言い直した質問を
+ * 面接官の声からも検知して、読み始めた回答案が入れ替わるのを防ぐ。
+ */
+const remoteAfterCueQuietMs = 8_000;
+/** 言い直した話題と同じ質問を、面接官の声から出さない時間。 */
+const remoteAfterCueWindowMs = 20_000;
 
 /** http の LAN アドレスなど、crypto.randomUUID がない環境でも動く ID. */
 export function createClientId(): string {
@@ -354,7 +386,11 @@ export function useGlassesInterview({
   );
 
   const runTurn = useCallback(
-    async (rawQuestion: string, source: GlassesTurnSource): Promise<void> => {
+    async (
+      rawQuestion: string,
+      source: GlassesTurnSource,
+      cueTopic: string | null = null,
+    ): Promise<void> => {
       const context = contextRef.current;
       const question = normalizeCommonTranscriptErrors(rawQuestion).trim();
       if (!context.ready || !question) {
@@ -366,6 +402,23 @@ export function useGlassesInterview({
       const followUp = isShortFollowUpQuestion(question);
       if (source === "remote-audio") {
         const now = Date.now();
+        // 本人が言い直したばかりの質問を、面接官の声からもう一度出さない。
+        const recentCue = turnsRef.current
+          .slice()
+          .reverse()
+          .find(
+            (turn) =>
+              turn.source === "self-cue" &&
+              now - turn.createdAt < remoteAfterCueWindowMs,
+          );
+        if (
+          recentCue &&
+          (now - recentCue.createdAt < remoteAfterCueQuietMs ||
+            topicOverlap(recentCue.cueTopic ?? "", question) >=
+              cueSameTopicOverlap)
+        ) {
+          return;
+        }
         const key = createTranscriptSubmitFingerprint(question);
         if (
           (!followUp && hasSimilarRemoteTurn(question)) ||
@@ -404,6 +457,7 @@ export function useGlassesInterview({
           // 聞き取った発話は、質問だと判定できるまで出さない。相づちなどを質問と取り違えて、
           // 読んでいる途中の回答案を差し替えてしまうのを防ぐ。
           pending: source === "remote-audio",
+          cueTopic,
         },
       ]);
 
@@ -432,7 +486,7 @@ export function useGlassesInterview({
             {
               transcript: question,
               speaker: source === "remote-audio" ? "remote" : "manual",
-              source,
+              source: source === "self-cue" ? "manual" : source,
             },
             controller.signal,
           );
@@ -809,6 +863,73 @@ export function useGlassesInterview({
     [runTurn],
   );
 
+  /**
+   * 本人が「挫折、そうですね」のように言い直した話題から、質問を出す。面接官の発話を
+   * 聞き取れていて話題と合えばその文を、なければ話題の定番の質問を使う。
+   */
+  const submitQuestionCue = useCallback(
+    (topic: string): QuestionCueResult => {
+      if (!contextRef.current.ready) {
+        return "not-ready";
+      }
+      const now = Date.now();
+      const sameTopic = (turn: GlassesTurn) =>
+        [turn.cueTopic, turn.question, turn.classifiedQuestion].some(
+          (text) =>
+            Boolean(text) &&
+            topicOverlap(topic, text ?? "") >= cueSameTopicOverlap,
+        );
+      const recentTurns = turnsRef.current.filter(
+        (turn) => now - turn.createdAt < cueDuplicateWindowMs,
+      );
+      // 同じ話題の質問がもう出ている（判定待ちを含む）。
+      if (recentTurns.some(sameTopic)) {
+        return "duplicate";
+      }
+      if (
+        recentTurns.some(
+          (turn) =>
+            turn.source === "self-cue" && now - turn.createdAt < cueCooldownMs,
+        )
+      ) {
+        return "cooldown";
+      }
+      // 面接官の声から拾って判定を待っている別の話題の質問は、言い直しを優先して捨てる。
+      const stale = recentTurns.filter(
+        (turn) => turn.source === "remote-audio" && turn.pending,
+      );
+      if (stale.length > 0) {
+        for (const turn of stale) {
+          controllersRef.current.get(turn.id)?.abort();
+          controllersRef.current.delete(turn.id);
+        }
+        commitTurns((current) =>
+          current.filter((turn) => !stale.some((item) => item.id === turn.id)),
+        );
+      }
+      // 前の質問より後に聞き取れた、面接官の発話。
+      const lastTurnAt = turnsRef.current.at(-1)?.createdAt ?? 0;
+      const heard = heardItems
+        .slice()
+        .reverse()
+        .find(
+          (item) =>
+            item.source === "remote" &&
+            item.final &&
+            item.text.trim() &&
+            item.createdAt > lastTurnAt &&
+            now - item.createdAt < cueRemoteTextWindowMs,
+        );
+      const question = buildCueQuestion(
+        topic,
+        heard ? normalizeTranscriptForSubmit(heard.text) : "",
+      );
+      void runTurn(question, "self-cue", topic);
+      return "submitted";
+    },
+    [commitTurns, heardItems, runTurn],
+  );
+
   const saveTurn = useCallback(
     (turnId: string) => {
       const turn = turnsRef.current.find((item) => item.id === turnId);
@@ -862,6 +983,7 @@ export function useGlassesInterview({
     selectCompany,
     toggleProfile,
     submitManualQuestion,
+    submitQuestionCue,
     saveTurn,
   };
 }

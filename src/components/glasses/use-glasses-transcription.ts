@@ -32,6 +32,10 @@ export type UtteranceMeta = {
   ownShare: number | null;
   /** 声の入ったフレームの音量の平均（0..1 の RMS）。診断用。 */
   level: number;
+  /** 確定の通し番号。区切りの音声を、文字起こしのやり直しのために取っておくときの鍵。 */
+  seq?: number;
+  /** 文字起こしをやり直した結果に置き換えたもの。 */
+  retried?: boolean;
 };
 
 export type GlassesTranscriptItem = TranscriptItem & {
@@ -83,6 +87,12 @@ export function useGlassesTranscription() {
     async (options: {
       transcriptionDelay?: RealtimeTranscriptionDelay;
       onLog?: (event: string, data?: Record<string, unknown>) => void;
+      /** 区切りの文字起こしが確定するたびに呼ぶ（空のときも）。 */
+      onUtteranceFinal?: (
+        itemId: string,
+        text: string,
+        meta: UtteranceMeta | null,
+      ) => void;
     }) => {
       socketRef.current?.stop();
       const socket = new RealtimeTranscriptionSocket<UtteranceMeta>({
@@ -126,6 +136,7 @@ export function useGlassesTranscription() {
             return;
           }
           const transcript = normalizeTranscriptForSubmit(text);
+          options.onUtteranceFinal?.(itemId, transcript, meta);
           setItems((current) => {
             const existing = current.some((item) => item.id === itemId);
             if (!transcript) {
@@ -170,6 +181,40 @@ export function useGlassesTranscription() {
     [],
   );
 
+  /**
+   * 確定した区切りの文字を、やり直した文字起こしに置き換える。空の区切りとして消していた
+   * ときは、新しい発話として足す。
+   */
+  const replaceText = useCallback(
+    (itemId: string, text: string, meta: UtteranceMeta | null) => {
+      const transcript = normalizeTranscriptForSubmit(text);
+      if (!transcript) {
+        return;
+      }
+      setItems((current) => {
+        if (current.some((item) => item.id === itemId)) {
+          return current.map((item) =>
+            item.id === itemId
+              ? { ...item, text: transcript, final: true, meta }
+              : item,
+          );
+        }
+        return [
+          {
+            id: itemId,
+            source: "remote" as const,
+            text: transcript,
+            final: true,
+            createdAt: Date.now(),
+            meta,
+          },
+          ...current,
+        ].slice(0, maxItems);
+      });
+    },
+    [],
+  );
+
   /** グラスから届いた PCM16（16kHz）のフレームを送る。 */
   const append = useCallback((bytes: Uint8Array) => {
     socketRef.current?.append(bytes);
@@ -204,6 +249,7 @@ export function useGlassesTranscription() {
     stop,
     append,
     commit,
+    replaceText,
     ensureConnected,
     stats,
   };

@@ -267,3 +267,109 @@ describe("glasses interview hook on a single audio stream", () => {
     view.unmount();
   });
 });
+
+describe("glasses interview hook when the wearer restates the topic", () => {
+  let answerQuestions: string[];
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    vi.restoreAllMocks();
+    answerQuestions = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/storage") {
+        return jsonResponse({ storage: defaultStorage });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        transcript?: string;
+        question?: string;
+      };
+      if (url === "/api/classify-question") {
+        return jsonResponse({
+          isQuestion: true,
+          confidence: 0.95,
+          question: body.transcript,
+          category: "experience",
+          requiresPersonalExample: true,
+          reason: "",
+        });
+      }
+      if (url === "/api/generate-answer") {
+        answerQuestions.push(body.question ?? "");
+        return sseResponse();
+      }
+      return jsonResponse({});
+    });
+  });
+
+  async function renderReady(items: TranscriptItem[] = []) {
+    const view = renderHook(
+      ({ items: current }: { items: TranscriptItem[] }) =>
+        useGlassesInterview({ items: current, autoSubmit: true }),
+      { initialProps: { items } },
+    );
+    await waitFor(() => expect(view.result.current.ready).toBe(true));
+    return view;
+  }
+
+  it("asks the standard question for a restated topic, once", async () => {
+    const view = await renderReady();
+    let result: string | undefined;
+    act(() => {
+      result = view.result.current.submitQuestionCue("挫折");
+    });
+    expect(result).toBe("submitted");
+    const question =
+      "これまでの挫折経験と、それをどう乗り越えたかを教えてください。";
+    await waitFor(() =>
+      expect(view.result.current.latestTurn).toMatchObject({
+        source: "self-cue",
+        question,
+        cueTopic: "挫折",
+        pending: false,
+      }),
+    );
+    expect(answerQuestions).toEqual([question]);
+
+    // 同じ話題をもう一度言っても、出し直さない。
+    act(() => {
+      result = view.result.current.submitQuestionCue("挫折");
+    });
+    expect(result).toBe("duplicate");
+    // 続けて答え始めた「そうですね、趣味と言いますか」も、すぐには別の質問にしない。
+    act(() => {
+      result = view.result.current.submitQuestionCue("趣味");
+    });
+    expect(result).toBe("cooldown");
+    expect(view.result.current.turns).toHaveLength(1);
+    view.unmount();
+  });
+
+  it("uses what the interviewer was heard saying, when it matches the topic", async () => {
+    // 言い終わる前に途切れた質問（質問として検知されない）。
+    const heard = "今まで何か挫折経験って言われるものは";
+    const view = await renderReady([remoteItem("item-1", heard)]);
+    act(() => {
+      view.result.current.submitQuestionCue("挫折");
+    });
+    await waitFor(() => expect(answerQuestions).toEqual([heard]));
+    view.unmount();
+  });
+
+  it("does not answer the same question again when the interviewer's words arrive later", async () => {
+    const view = await renderReady();
+    act(() => {
+      view.result.current.submitQuestionCue("志望理由");
+    });
+    await waitFor(() => expect(answerQuestions).toHaveLength(1));
+    // 面接官の声の文字起こしが、言い直しのあとから届いた。
+    view.rerender({
+      items: [remoteItem("item-2", "当社を志望した理由を教えてください。")],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(answerQuestions).toHaveLength(1);
+    expect(view.result.current.turns).toHaveLength(1);
+    view.unmount();
+  });
+});

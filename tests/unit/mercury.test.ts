@@ -28,7 +28,7 @@ describe("Mercury text provider env", () => {
   it("follows AI_PROVIDER when AI_TEXT_PROVIDER is unset", () => {
     const env = getServerEnv();
     expect(env.TEXT_PROVIDER).toBe("openai");
-    expect(env.CLASSIFIER_MODEL).toBe("gpt-5.4-nano");
+    expect(env.CLASSIFIER_MODEL).toBe("gpt-6-luna");
   });
 
   it("routes text models to Mercury but keeps transcription and company research on OpenAI", () => {
@@ -45,8 +45,8 @@ describe("Mercury text provider env", () => {
     expect(env.GROUP_DISCUSSION_MODEL).toBe("mercury-3");
     expect(env.INTERVIEW_LEARNING_MODEL).toBe("mercury-3");
     expect(structuredOutputModel(env)).toBe("mercury-3");
-    expect(env.TRANSCRIPTION_MODEL).toBe("gpt-realtime-whisper");
-    expect(env.COMPANY_RESEARCH_MODEL).toBe("gpt-5.6-sol");
+    expect(env.TRANSCRIPTION_MODEL).toBe("gpt-live-transcribe");
+    expect(env.COMPANY_RESEARCH_MODEL).toBe("gpt-6.2-sol");
     expect(env.MERCURY_FAST_REASONING_EFFORT).toBe("instant");
     expect(env.MERCURY_REASONING_EFFORT).toBe("medium");
   });

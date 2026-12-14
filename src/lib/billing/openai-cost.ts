@@ -13,9 +13,30 @@ type TextPricing = {
   outputPerMillionUsd: number;
 };
 
-// OpenAI API standard pricing, verified 2026-07-15.
+// OpenAI API standard pricing, verified 2026-07-15 (GPT-6 family 2026-12-14).
+// Fast mode (service_tier "fast"/"priority") costs twice the standard price.
 // Keep this table server-side and update it when model pricing changes.
 const textPricing: Record<string, TextPricing> = {
+  "gpt-6.3-astra": {
+    inputPerMillionUsd: 8,
+    cachedInputPerMillionUsd: 0.4,
+    outputPerMillionUsd: 40,
+  },
+  "gpt-6.2-sol": {
+    inputPerMillionUsd: 2,
+    cachedInputPerMillionUsd: 0.1,
+    outputPerMillionUsd: 10,
+  },
+  "gpt-6.1-terra": {
+    inputPerMillionUsd: 1,
+    cachedInputPerMillionUsd: 0.05,
+    outputPerMillionUsd: 5,
+  },
+  "gpt-6-luna": {
+    inputPerMillionUsd: 0.1,
+    cachedInputPerMillionUsd: 0.01,
+    outputPerMillionUsd: 0.5,
+  },
   "gpt-5.6-sol": {
     inputPerMillionUsd: 5,
     cachedInputPerMillionUsd: 0.5,
@@ -55,6 +76,7 @@ const textPricing: Record<string, TextPricing> = {
 
 const audioPricingPerMinuteUsd: Record<string, number> = {
   "gpt-realtime-whisper": 0.017,
+  "gpt-live-transcribe": 0.017,
 };
 
 const defaultWebSearchUsdPerCall = 0.01;

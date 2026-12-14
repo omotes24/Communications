@@ -1,6 +1,10 @@
 import { requireApiUser } from "@/lib/auth/server";
 import { getServerEnv, assertOpenAIKey } from "@/lib/openai/env";
-import { japaneseInterviewTranscriptionPrompt } from "@/lib/openai/transcription";
+import {
+  acceptsTranscriptionDelay,
+  japaneseInterviewTranscriptionPrompt,
+  transcriptionLanguageOptions,
+} from "@/lib/openai/transcription";
 import { isRealtimeTranscriptionDelay } from "@/lib/openai/transcription-delay";
 import { jsonError, toPublicError } from "@/lib/privacy/logging";
 import { estimateRealtimeSessionTokens } from "@/lib/tokens/ai-estimates";
@@ -63,8 +67,8 @@ export async function POST(request: Request): Promise<Response> {
     );
     const transcriptionConfig = {
       model: env.TRANSCRIPTION_MODEL,
-      language: "ja",
-      ...(env.TRANSCRIPTION_MODEL === "gpt-realtime-whisper"
+      ...transcriptionLanguageOptions(env.TRANSCRIPTION_MODEL),
+      ...(acceptsTranscriptionDelay(env.TRANSCRIPTION_MODEL)
         ? {
             delay:
               requestedTranscriptionDelay ?? env.OPENAI_TRANSCRIPTION_DELAY,

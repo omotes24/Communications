@@ -56,6 +56,18 @@ import {
   type PrompterState,
 } from "@/lib/glasses/prompter";
 import {
+  findQuestionCue,
+  stripCuePunctuation,
+} from "@/lib/glasses/question-cue";
+import {
+  retranscribe,
+  retryMinSpeechSeconds,
+  retryReason,
+  shouldUseRetriedText,
+} from "@/lib/glasses/retranscribe";
+import {
+  endsWithSentenceMark,
+  looksUnfinishedText,
   UtteranceCommitter,
   VoiceActivityDetector,
   type CommitReason,
@@ -90,6 +102,37 @@ const audioStatsEveryTicks = 20;
 const ownUtteranceShare = 0.5;
 /** スマホの画面に出しておく文字起こしの行数。 */
 const transcriptPreviewLines = 4;
+/**
+ * 音声を送るまでに置く遅れ（秒）。本人の声だと分かるのは話し始めて 0.15〜0.3 秒たってから
+ * なので、遅らせて送らないと、話し始めの音（「点数、そうですね」の「点数」など）が前の
+ * 区切りに入って、文字にならない。遅らせておけば、本人の声だと分かったところで、まだ
+ * 送っていない話し始めの音ごと本人の発話に入れられる。
+ */
+const ownOnsetLookbackSeconds = 0.4;
+
+type QueuedFrame = {
+  pcm: Uint8Array;
+  level: number;
+  isSelf: boolean;
+  own: boolean;
+  speech: boolean;
+  frameSeconds: number;
+};
+
+/** 文字起こしのやり直しのために取っておく、1 区切りの音声の上限（PCM16・16kHz で 22 秒）。 */
+const maxRetryAudioBytes = 22 * 16_000 * 2;
+/** やり直しのために音声を取っておく区切りの数。 */
+const maxRetryAudioItems = 6;
+
+/** 本人の言い直し（「挫折、そうですね」）を探す、直近の発話の時間。 */
+const cueWindowMs = 8_000;
+/**
+ * 面接官の質問を出してからこの間は、助詞で続く言い方を言い直しとみなさない。答え始めは
+ * 質問の 10〜15 秒あとになることがある（回答案を読んでから話し始めるため）。
+ */
+const cueStrictAfterQuestionMs = 45_000;
+/** 同じ言い直しを、この時間のうちは二度使わない。 */
+const cueRepeatWindowMs = 20_000;
 
 /**
  * 無音の区切りを確定したときに返る、中身のない文字起こしを捨てる。
@@ -137,6 +180,7 @@ export function GlassesInterviewScreen({
     stop: stopGlassesTranscription,
     append: appendGlassesAudio,
     commit: commitGlassesUtterance,
+    replaceText: replaceGlassesText,
     ensureConnected: ensureGlassesConnected,
     stats: glassesSocketStats,
   } = glassesTranscription;
@@ -154,8 +198,12 @@ export function GlassesInterviewScreen({
   const [transport, setTransport] = useState<AudioTransport | null>(null);
   // 本人の声は、グラスの話者判定と声の大きさの両方で見分ける（判定だけでは外れる）。
   const [excludeSelf, setExcludeSelf] = useState(true);
+  const [questionCue, setQuestionCue] = useState(true);
+  // 文字起こしの待ち（delay）。low は途中経過が早く届くので、言いかけの判定（区切りを待つか）
+  // が正しく働き、質問の終わりまで 1 つの文で取れる。実際の面接動画で high より速く、同じかより
+  // 正確だった。
   const [transcriptionDelay, setTranscriptionDelay] =
-    useState<RealtimeTranscriptionDelay>("high");
+    useState<RealtimeTranscriptionDelay>("low");
   const [view, setView] = useState<HudView>("script");
   const [micSource, setMicSource] = useState<GlassesMicSource>("glasses");
   // index が null のあいだは、読んでいる位置に合わせてページを自動で送る。
@@ -187,8 +235,19 @@ export function GlassesInterviewScreen({
   const speechSecondsRef = useRef(0);
   const ownVoiceRef = useRef<OwnVoiceDetector | null>(null);
   const ownSpeakingRef = useRef(false);
+  const cueStateRef = useRef({
+    usedIds: new Set<string>(),
+    lastPhrase: "",
+    lastAt: 0,
+  });
   // いま途中まで届いている文字起こし（まだ確定していないもの）。
   const livePartialRef = useRef("");
+  /**
+   * いま送っている区切り（まだ確定していない発話）の文字起こしの途中経過。確定したあとに
+   * 届く前の区切りの途中経過は含めない。区切りを早めるか待つかの判断に使う。
+   */
+  const currentPartialRef = useRef("");
+  const lastCommitAtRef = useRef(0);
   // 読み上げ位置を数え始めた質問。回答案が届いた時点から数える。
   const prompterTurnRef = useRef<string | null>(null);
   const levelRef = useRef(0);
@@ -207,6 +266,14 @@ export function GlassesInterviewScreen({
   const committerRef = useRef<UtteranceCommitter | null>(null);
   // いまの区切り（発話）で、声の入っていたフレームと、そのうち「自分の声」とされた数。
   const utteranceRef = useRef(emptyUtterance());
+  /** まだ送っていない音声（ownOnsetLookbackSeconds ぶん）。 */
+  const audioQueueRef = useRef<QueuedFrame[]>([]);
+  /** いまの区切りで送った音声（文字起こしをやり直すときに使う）。 */
+  const itemAudioRef = useRef<Uint8Array[]>([]);
+  const itemAudioBytesRef = useRef(0);
+  const commitSeqRef = useRef(0);
+  /** 確定の通し番号ごとに取っておく、相手の声の区切りの音声。 */
+  const retryAudioRef = useRef(new Map<number, Uint8Array>());
   const appendAudioRef = useRef<(bytes: Uint8Array) => void>(() => {});
   const commitHandlerRef = useRef<(meta: UtteranceMeta) => boolean>(
     () => false,
@@ -324,6 +391,96 @@ export function GlassesInterviewScreen({
     () => activeItems.find((item) => !item.final)?.text ?? "",
     [activeItems],
   );
+
+  // 本人が「挫折、そうですね」「そうですね、志望理由」のように話題を言い直したら、
+  // その話題の質問として回答案を出す。面接官の声を聞き取れなかったときの手立て。
+  const submitQuestionCue = interview.submitQuestionCue;
+  const latestAnswer = latestTurn?.draft.answer ?? "";
+  useEffect(() => {
+    if (!questionCue || session !== "live") {
+      return;
+    }
+    const now = Date.now();
+    const cueState = cueStateRef.current;
+    const finals = activeItems
+      .filter((item) => item.final && item.text.trim())
+      .sort((left, right) => left.createdAt - right.createdAt);
+    // 面接官が最後に話したあとの、本人の発話だけを見る。話者の判定が届かないとき
+    // （スマホのマイク）は、だれの発話か分からないので、直近の発話をそのまま見る。
+    let lastOtherAt = 0;
+    if (speakerRoleSeen) {
+      for (const item of finals) {
+        if (
+          !isOwnUtterance(item) &&
+          normalizeTranscriptForSubmit(item.text).length > 2
+        ) {
+          lastOtherAt = Math.max(lastOtherAt, item.createdAt);
+        }
+      }
+    }
+    const own = finals
+      .filter(
+        (item) =>
+          (!speakerRoleSeen || isOwnUtterance(item)) &&
+          item.createdAt > lastOtherAt &&
+          now - item.createdAt < cueWindowMs &&
+          !cueState.usedIds.has(item.id),
+      )
+      .slice(-2);
+    const partialItem = activeItems.find((item) => !item.final);
+    const partial =
+      partialItem &&
+      !cueState.usedIds.has(partialItem.id) &&
+      (!speakerRoleSeen || ownSpeakingRef.current)
+        ? partialItem.text
+        : "";
+    const text = own.map((item) => item.text).join("") + partial;
+    if (!text.trim()) {
+      return;
+    }
+    // 面接官の質問を出したばかりのときは、「そうですね、趣味は、…」のような答え始めを
+    // 言い直しと取り違えないよう、助詞で続かない言い方（「そうですね、趣味、」）だけにする。
+    const strict =
+      latestTurn?.source === "remote-audio" &&
+      now - latestTurn.createdAt < cueStrictAfterQuestionMs;
+    const cue = findQuestionCue(text, { final: !partial, strict });
+    if (!cue) {
+      return;
+    }
+    for (const item of own) {
+      cueState.usedIds.add(item.id);
+    }
+    if (partialItem && partial) {
+      cueState.usedIds.add(partialItem.id);
+    }
+    const phrase = stripCuePunctuation(cue.phrase);
+    if (
+      phrase === cueState.lastPhrase &&
+      now - cueState.lastAt < cueRepeatWindowMs
+    ) {
+      return;
+    }
+    cueState.lastPhrase = phrase;
+    cueState.lastAt = now;
+    // 読み上げている回答案に同じ言い方が書いてあれば、言い直しではなく読み上げ。
+    const reading =
+      phrase.length > 0 && stripCuePunctuation(latestAnswer).includes(phrase);
+    const result = reading ? "reading" : submitQuestionCue(cue.topic);
+    diagnosticsRef.current?.log("cue", {
+      topic: cue.topic,
+      phrase: cue.phrase,
+      kind: cue.kind,
+      result,
+    });
+  }, [
+    activeItems,
+    latestAnswer,
+    latestTurn,
+    questionCue,
+    session,
+    speakerRoleSeen,
+    submitQuestionCue,
+  ]);
   const readingLine = reading.turnId === latestTurnId ? reading.line : 0;
   const finished = latestTurnId !== null && finishedTurnId === latestTurnId;
   const autoPageIndex =
@@ -480,22 +637,98 @@ export function GlassesInterviewScreen({
   const commitUtterance = useCallback((reason: CommitReason) => {
     const utterance = utteranceRef.current;
     utteranceRef.current = emptyUtterance();
+    lastCommitAtRef.current = Date.now();
+    currentPartialRef.current = "";
     const share = (count: number) =>
       speakerRoleSeenRef.current && utterance.speechFrames > 0
         ? Number((count / utterance.speechFrames).toFixed(2))
         : null;
+    const ownShare = share(utterance.ownFrames);
+    const speechSeconds = Number(utterance.speechSeconds.toFixed(2));
+    const seq = (commitSeqRef.current += 1);
+    // 相手の声の区切りは、文字起こしが落ちたときにやり直せるよう、音声を取っておく。
+    const chunks = itemAudioRef.current;
+    itemAudioRef.current = [];
+    itemAudioBytesRef.current = 0;
+    if (
+      transportRef.current === "socket" &&
+      (ownShare === null || ownShare < ownUtteranceShare) &&
+      speechSeconds >= retryMinSpeechSeconds
+    ) {
+      const audio = new Uint8Array(
+        chunks.reduce((sum, chunk) => sum + chunk.length, 0),
+      );
+      let offset = 0;
+      for (const chunk of chunks) {
+        audio.set(chunk, offset);
+        offset += chunk.length;
+      }
+      const kept = retryAudioRef.current;
+      kept.set(seq, audio);
+      while (kept.size > maxRetryAudioItems) {
+        const oldest = kept.keys().next().value;
+        if (oldest === undefined) {
+          break;
+        }
+        kept.delete(oldest);
+      }
+    }
     const sent = commitHandlerRef.current({
       reason,
-      speechSeconds: Number(utterance.speechSeconds.toFixed(2)),
+      speechSeconds,
       selfShare: share(utterance.selfFrames),
-      ownShare: share(utterance.ownFrames),
+      ownShare,
       level:
         utterance.speechFrames > 0
           ? Number((utterance.levelSum / utterance.speechFrames).toFixed(4))
           : 0,
+      seq,
     });
     audioStatsRef.current?.commit(sent ? "sent" : "skipped", reason);
   }, []);
+
+  /**
+   * 区切りの文字起こしが確定した。相手の声の区切りで、声の長さに比べて文字が少なすぎる
+   * （残響や BGM で文字起こしが落ちた）とき、または声が長いのに質問として拾えなかった
+   * ときは、取っておいた音声で文字起こしをやり直す。
+   */
+  const utteranceFinalRef = useRef<
+    (itemId: string, text: string, meta: UtteranceMeta | null) => void
+  >(() => {});
+  useEffect(() => {
+    utteranceFinalRef.current = (itemId, text, meta) => {
+      const seq = meta?.seq;
+      if (!meta || seq === undefined) {
+        return;
+      }
+      const audio = retryAudioRef.current.get(seq);
+      if (!audio) {
+        return;
+      }
+      retryAudioRef.current.delete(seq);
+      const reason = retryReason(text, meta.speechSeconds);
+      if (!reason) {
+        return;
+      }
+      const startedAt = performance.now();
+      void retranscribe(audio).then((retried) => {
+        const before = normalizeTranscriptForSubmit(text);
+        const after = retried ? normalizeTranscriptForSubmit(retried) : "";
+        const used = shouldUseRetriedText(before, after, reason);
+        diagnosticsRef.current?.log("retry", {
+          seq,
+          reason,
+          before,
+          after,
+          used,
+          ms: Math.round(performance.now() - startedAt),
+        });
+        if (used && sessionRef.current === "live") {
+          replaceGlassesText(itemId, after, { ...meta, retried: true });
+        }
+      });
+    };
+  }, [replaceGlassesText]);
 
   /** 話の切れ目に来ていたら、いままでの音声を 1 つの発話として確定する。 */
   const pollCommits = useCallback(
@@ -589,10 +822,18 @@ export function GlassesInterviewScreen({
     // 切れないぶん認識が正確になる。
     micSourceRef.current = micSource;
     voiceRef.current = new VoiceActivityDetector();
-    committerRef.current = new UtteranceCommitter(performance.now());
+    // 文字起こしの途中経過が言いかけで終わっているあいだは、言い終わりの区切りを少し待つ。
+    committerRef.current = new UtteranceCommitter(performance.now(), {
+      holdEnd: () => looksUnfinishedText(currentPartialRef.current),
+      endEarly: () => endsWithSentenceMark(currentPartialRef.current),
+    });
     ownVoiceRef.current = new OwnVoiceDetector();
     ownSpeakingRef.current = false;
     utteranceRef.current = emptyUtterance();
+    audioQueueRef.current = [];
+    itemAudioRef.current = [];
+    itemAudioBytesRef.current = 0;
+    retryAudioRef.current.clear();
 
     let nextTransport: AudioTransport = "socket";
     let socketError: string | null = null;
@@ -600,6 +841,8 @@ export function GlassesInterviewScreen({
       await startGlassesTranscription({
         transcriptionDelay,
         onLog: (event, data) => diagnosticsRef.current?.log(event, data),
+        onUtteranceFinal: (itemId, text, meta) =>
+          utteranceFinalRef.current(itemId, text, meta),
       });
     } catch (caught) {
       socketError = toErrorMessage(caught, "接続できませんでした");
@@ -927,34 +1170,10 @@ export function GlassesInterviewScreen({
             // 本人が話しているかを、グラスの判定と声の大きさで見分ける。
             own =
               ownVoiceRef.current?.update(level, isSelf, frameSeconds) ?? false;
-            if (own !== ownSpeakingRef.current) {
-              ownSpeakingRef.current = own;
-              // 話し手が替わったところで、ここまでの音声を 1 つの発話として区切る。
-              cutUtteranceRef.current(now);
-            }
-            // 音声は、だれの声でも 1 本にまとめて送る。
-            let playedUntilMs = now;
-            if (transportRef.current === "socket") {
-              appendAudioRef.current(audio.pcm);
-            } else {
-              const bridge = pcmBridgeRef.current;
-              bridge?.push(audio.pcm);
-              playedUntilMs = now + (bridge?.pendingSeconds() ?? 0) * 1000;
-            }
             levelRef.current = Math.max(levelRef.current * 0.7, level);
             speech =
               voiceRef.current?.update(level, frameSeconds, own) ?? false;
             if (speech) {
-              const utterance = utteranceRef.current;
-              utterance.speechFrames += 1;
-              utterance.speechSeconds += frameSeconds;
-              utterance.levelSum += level;
-              if (isSelf) {
-                utterance.selfFrames += 1;
-              }
-              if (own) {
-                utterance.ownFrames += 1;
-              }
               ownVoiceRef.current?.observeSpeech(level, isSelf, own);
               // 読み上げの時計。本人の声を見分けられるときは、本人が話している分だけ進める。
               // 声が小さくて大きさでは見分けられない人は、グラスの判定が続いていれば進める。
@@ -966,7 +1185,69 @@ export function GlassesInterviewScreen({
                 speechSecondsRef.current += frameSeconds;
               }
             }
-            committerRef.current?.onAudio(speech, playedUntilMs, now);
+            const queue = audioQueueRef.current;
+            queue.push({
+              pcm: audio.pcm,
+              level,
+              isSelf,
+              own,
+              speech,
+              frameSeconds,
+            });
+            if (own !== ownSpeakingRef.current) {
+              ownSpeakingRef.current = own;
+              // 話し手が替わったところで、送ったところまでを 1 つの発話として区切る。
+              // まだ送っていない直前の音（話し始めの声）は、替わったあとの発話に入れる。
+              cutUtteranceRef.current(now);
+              for (const queued of queue) {
+                queued.own = own;
+              }
+            }
+            // 遅れのぶんを超えた古い音声から送る。音声は、だれの声でも 1 本にまとめて送る。
+            let queuedSeconds = queue.reduce(
+              (sum, queued) => sum + queued.frameSeconds,
+              0,
+            );
+            while (
+              queue.length > 0 &&
+              queuedSeconds > ownOnsetLookbackSeconds + 1e-9
+            ) {
+              const next = queue.shift();
+              if (!next) {
+                break;
+              }
+              queuedSeconds -= next.frameSeconds;
+              let playedUntilMs = now;
+              if (transportRef.current === "socket") {
+                appendAudioRef.current(next.pcm);
+                const chunks = itemAudioRef.current;
+                chunks.push(next.pcm);
+                itemAudioBytesRef.current += next.pcm.length;
+                while (
+                  itemAudioBytesRef.current > maxRetryAudioBytes &&
+                  chunks.length > 1
+                ) {
+                  itemAudioBytesRef.current -= chunks.shift()?.length ?? 0;
+                }
+              } else {
+                const bridge = pcmBridgeRef.current;
+                bridge?.push(next.pcm);
+                playedUntilMs = now + (bridge?.pendingSeconds() ?? 0) * 1000;
+              }
+              if (next.speech) {
+                const utterance = utteranceRef.current;
+                utterance.speechFrames += 1;
+                utterance.speechSeconds += next.frameSeconds;
+                utterance.levelSum += next.level;
+                if (next.isSelf) {
+                  utterance.selfFrames += 1;
+                }
+                if (next.own) {
+                  utterance.ownFrames += 1;
+                }
+              }
+              committerRef.current?.onAudio(next.speech, playedUntilMs, now);
+            }
           } catch {
             // 1 フレームの処理に失敗しても、次のフレームから続ける。
           }
@@ -1031,7 +1312,11 @@ export function GlassesInterviewScreen({
 
   useEffect(() => {
     livePartialRef.current = livePartial;
-  }, [livePartial]);
+    const current = activeItems.find(
+      (item) => !item.final && item.createdAt >= lastCommitAtRef.current,
+    );
+    currentPartialRef.current = current?.text ?? "";
+  }, [activeItems, livePartial]);
 
   // 読み上げ位置の追跡に使う最新の値。タイマーから読むので ref に置く。
   useEffect(() => {
@@ -1448,6 +1733,17 @@ export function GlassesInterviewScreen({
             </>
           ) : null}
           <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={questionCue}
+              onChange={(event) => setQuestionCue(event.target.checked)}
+            />
+            話題の言い直しで質問を出す
+          </label>
+          <p className="leading-5 text-[#6e6e73]">
+            質問を聞き取れなかったときは、「挫折、そうですね、」「そうですね、志望理由、」のように話題を口にすると、その話題の回答案を出します。「強み」「弱み」のような話題は、それだけ言っても出ます。
+          </p>
+          <label className="flex items-center gap-2">
             文字起こし
             <select
               className="rounded-lg bg-[#f5f5f7] px-2 py-1"
@@ -1459,8 +1755,8 @@ export function GlassesInterviewScreen({
                 )
               }
             >
-              <option value="high">高精度（標準）</option>
-              <option value="xhigh">最高精度（遅め）</option>
+              <option value="low">標準（速い）</option>
+              <option value="high">高精度（遅め）</option>
             </select>
           </label>
           <div className="flex items-center gap-2">

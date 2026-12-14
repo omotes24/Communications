@@ -176,12 +176,18 @@ async function feed(count: number, amplitude: number, roles: Role[]) {
 const otherVoice = 700;
 const ownVoice = 4500;
 
-/** 少し黙ってから話し、言い終えて黙る。 */
+/**
+ * 少し黙ってから話し、言い終えて黙る。音声は 0.4 秒遅らせて送る（話し始めを本人の発話に
+ * 入れるため）ので、言い終わりの確定（間 1.0 秒 + 余裕 0.25 秒）はその分あとになる。
+ */
 async function speak(roles: Role[], amplitude = otherVoice) {
   await feed(6, 30, ["other"]);
   await feed(24, amplitude, roles);
-  await feed(18, 30, ["other"]);
+  await feed(36, 30, ["other"]);
 }
+
+/** 遅らせて送る音声のフレーム数（0.4 秒 / 50ms）。 */
+const lookbackFrames = 8;
 
 function hudText(key: "status" | "body" | "footer"): string {
   const index = { status: 0, body: 1, footer: 2 }[key];
@@ -193,6 +199,8 @@ function hudText(key: "status" | "body" | "footer"): string {
 // ずれる。たまたまの失敗で CI を落とさないよう、失敗した試験は 2 回までやり直す。
 describe("glasses audio flow", { retry: 2 }, () => {
   let calls: string[];
+  let answerQuestions: string[];
+  let retryText: string | null;
   let answerDraft: typeof draft;
 
   beforeEach(() => {
@@ -202,9 +210,11 @@ describe("glasses audio flow", { retry: 2 }, () => {
     hud.micCalls.length = 0;
     FakeWebSocket.instances = [];
     calls = [];
+    answerQuestions = [];
+    retryText = null;
     answerDraft = draft;
     vi.stubGlobal("WebSocket", FakeWebSocket);
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
       if (url === "/api/storage") {
         return jsonResponse({ storage: defaultStorage });
@@ -223,7 +233,17 @@ describe("glasses audio flow", { retry: 2 }, () => {
           reason: "",
         });
       }
+      if (url === "/api/transcribe-audio") {
+        const form = init?.body as FormData;
+        return retryText !== null && form.get("purpose") === "retry"
+          ? jsonResponse({ text: retryText })
+          : jsonResponse({ text: "" });
+      }
       if (url === "/api/generate-answer") {
+        answerQuestions.push(
+          (JSON.parse(String(init?.body ?? "{}")) as { question?: string })
+            .question ?? "",
+        );
         return new Response(
           `event: done\ndata: ${JSON.stringify({ draft: answerDraft })}\n\n`,
           { status: 200, headers: { "Content-Type": "text/event-stream" } },
@@ -266,8 +286,10 @@ describe("glasses audio flow", { retry: 2 }, () => {
 
     // 1 つの質問のあいだ、話者の判定が 1 フレームごとに入れ替わる。
     await speak(["self", "other", "other", "self"]);
-    // 判定に関係なく、全フレームを同じ接続に送っている。
-    expect(socket.count("input_audio_buffer.append")).toBe(48);
+    // 判定に関係なく、全フレームを同じ接続に送っている（最後の 0.4 秒はまだ送っていない）。
+    expect(socket.count("input_audio_buffer.append")).toBe(
+      6 + 24 + 36 - lookbackFrames,
+    );
     // 言い終わりで 1 回だけ確定する。
     expect(socket.count("input_audio_buffer.commit")).toBe(1);
 
@@ -346,6 +368,8 @@ describe("glasses audio flow", { retry: 2 }, () => {
       screen.getByRole("checkbox", { name: /自分の声を質問の検知から外す/ }),
     ).toBeChecked();
 
+    // 始まってしばらくは、雑音だけが届く。
+    await feed(12, 30, ["other"]);
     // 本人の声（グラスの判定は self、声は大きい）。質問の形でも検知に回さない。
     await speak(["self", "self", "self", "self", "other"], ownVoice);
     // 話し始めと話し終わりで区切るので、本人の発話は前後の音声と混ざらない。
@@ -365,6 +389,48 @@ describe("glasses audio flow", { retry: 2 }, () => {
     act(() => socket.transcribe(draft.question));
     await waitFor(() => expect(calls).toContain("/api/classify-question"));
     await waitFor(() => expect(hudText("body")).toContain("Q 学生時代に"));
+  }, 20_000);
+
+  it("asks about the topic the wearer restates, even when the interviewer was not heard", async () => {
+    const socket = await startSession();
+    expect(
+      screen.getByRole("checkbox", { name: "話題の言い直しで質問を出す" }),
+    ).toBeChecked();
+
+    // 面接官の質問は聞き取れなかった（文字起こしが空）。
+    await speak(["other"]);
+    act(() => socket.transcribe(""));
+    // 本人が「挫折、そうですね」と言い直す。
+    await speak(["self", "self", "self", "self", "other"], ownVoice);
+    act(() => socket.transcribe("挫折、、そうですね、"));
+    await waitFor(() =>
+      expect(answerQuestions).toEqual([
+        "これまでの挫折経験と、それをどう乗り越えたかを教えてください。",
+      ]),
+    );
+    await waitFor(() => expect(hudText("body")).toContain("Q "));
+  }, 20_000);
+
+  it("redoes a transcript that came back empty for a long stretch of the interviewer's voice", async () => {
+    retryText = draft.question;
+    const socket = await startSession();
+    // 面接官が 2 秒話したのに、文字起こしが空で返った（残響や BGM で落ちた）。
+    await feed(6, 30, ["other"]);
+    await feed(40, otherVoice, ["other", "self"]);
+    await feed(36, 30, ["other"]);
+    act(() => socket.transcribe(""));
+    // 取っておいた音声を送り直し、その文字で質問を出す。
+    await waitFor(() => expect(calls).toContain("/api/transcribe-audio"));
+    await waitFor(() => expect(answerQuestions).toEqual([draft.question]));
+    await waitFor(() => expect(hudText("body")).toContain("Q 学生時代に"));
+  }, 20_000);
+
+  it("does not take the interviewer's 「そうですね」 for a restated topic", async () => {
+    const socket = await startSession();
+    await speak(["other"]);
+    act(() => socket.transcribe("そうですね、志望理由、"));
+    await sleep(400);
+    expect(answerQuestions).toEqual([]);
   }, 20_000);
 
   it("sends the wearer's speech to question detection when told not to separate it", async () => {

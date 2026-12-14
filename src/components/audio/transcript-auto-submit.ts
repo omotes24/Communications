@@ -11,6 +11,11 @@ const localQuestionIntroLookbackLength = 14;
 const minimumContainedFingerprintLength = 8;
 const minimumSimilarFingerprintLength = 18;
 const minimumSharedSuffixFingerprintLength = 12;
+// 末尾が同じでも、どの質問にも付く丁寧な結び（「〜いただいてもよろしいですか」）だけが
+// 同じなら別の質問。結びを除いて、これだけの文字が同じときに同じ質問とみなす。
+const minimumSharedSuffixContentLength = 5;
+const politeQuestionEndingPattern =
+  /(?:(?:て|で)?(?:いただ|頂)(?:いても|けても)?(?:よろしい|宜しい)(?:です|でしょう)か|(?:て|で)?(?:いただ|頂)けます(?:でしょう)?か|(?:て|で)?(?:ください|くださいますか|もらえますか)|でしょうか|ですかね|ですか|ますか)$/;
 const fingerprintSimilarityThreshold = 0.84;
 // 質問の言い方は「〜ですか？」に限らない。疑問符が付かない文字起こしも多いので、
 // 文末の形そのもので判定する。
@@ -40,7 +45,15 @@ const completeQuestionEndPatterns = [
   ),
   // 遠回しな依頼（〜を伺いたいんですが、〜を教えてほしいです、〜いただければと思います）。
   new RegExp(
-    `(?:ほしい|欲しい|もらいたい|いただきたい|頂きたい|伺いたい|お伺いしたい|お聞きしたい|聞きたい|知りたい|お尋ねしたい)(?:です|んです|のです|なと思います|と思います|と思っています|と思いまして)?(?:が|けど|けれど|けれども)?${sentenceEndSource}`,
+    `(?:ほしい|欲しい|もらいたい|いただきたい|頂きたい|伺いたい|お伺いしたい|お聞きしたい|聞きたい|知りたい|お尋ねしたい)(?:です|んです|のです|(?:な|なぁ|なあ)?(?:と|って)(?:思います|思うんです|思うのです|思っています|思っております|思いまして))?(?:が|けど|けども|けれど|けれども)?${sentenceEndSource}`,
+  ),
+  // 相手の考えを推し量る問いかけ（〜をお持ちなのかなと思うんですけれども）。
+  new RegExp(
+    `(?:のかな|かな)(?:ぁ|あ)?(?:と|って)(?:思います|思うんです|思うのです|思っています|思いまして)(?:が|けど|けども|けれど|けれども)?${sentenceEndSource}`,
+  ),
+  // 依頼の「〜いただけますか」の「か」が文字起こしで落ちたもの（教えていただけます）。
+  new RegExp(
+    `(?:教えて|聞かせて|話して|お話し|お聞かせ|ご説明|ご紹介|説明して|紹介して)(?:いただけ|頂け|もらえ)ます${sentenceEndSource}`,
   ),
   new RegExp(
     `(?:いただけれ|頂けれ|もらえれ)ば(?:と思います|幸いです|助かります|嬉しいです|うれしいです)?${sentenceEndSource}`,
@@ -457,9 +470,13 @@ export function areSimilarTranscriptSubmitFingerprints(
   ) {
     return true;
   }
+  const sharedSuffixLength = countCommonSuffixLength(left, right);
   if (
-    countCommonSuffixLength(left, right) >=
-    minimumSharedSuffixFingerprintLength
+    sharedSuffixLength >= minimumSharedSuffixFingerprintLength &&
+    left
+      .slice(left.length - sharedSuffixLength)
+      .replace(politeQuestionEndingPattern, "").length >=
+      minimumSharedSuffixContentLength
   ) {
     return true;
   }

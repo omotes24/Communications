@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import { OwnVoiceDetector, ownVoiceTuning } from "@/lib/glasses/own-voice";
 import {
+  endsWithSentenceMark,
+  looksUnfinishedText,
   UtteranceCommitter,
   utteranceCommitTuning,
   VoiceActivityDetector,
@@ -267,10 +269,17 @@ function simulate(
   speechAt: (ms: number) => boolean,
   totalMs: number,
   queueMs = 60,
+  holdEnd?: (ms: number) => boolean,
+  endEarly?: (ms: number) => boolean,
 ) {
-  const committer = new UtteranceCommitter(0);
+  let current = 0;
+  const committer = new UtteranceCommitter(0, {
+    ...(holdEnd ? { holdEnd: () => holdEnd(current) } : {}),
+    ...(endEarly ? { endEarly: () => endEarly(current) } : {}),
+  });
   const commits: Array<{ at: number; reason: string }> = [];
   for (let now = 0; now <= totalMs; now += 20) {
+    current = now;
     committer.onAudio(speechAt(now), now + queueMs, now);
     const reason = committer.poll(now);
     if (reason) {
@@ -320,25 +329,85 @@ describe("utterance committer", () => {
   });
 
   it("cuts very long speech at a breath, or by force", () => {
-    // 9.5 秒のところに 0.5 秒の息継ぎがある長い発話。
-    const withBreath = simulate((ms) => ms < 9500 || ms >= 10_000, 12_000);
+    const { softMaxUtteranceMs, hardMaxUtteranceMs, breathMs } =
+      utteranceCommitTuning;
+    // 区切りの長さを 0.5 秒過ぎたところに、0.5 秒の息継ぎがある長い発話。
+    const withBreath = simulate(
+      (ms) => ms < softMaxUtteranceMs + 500 || ms >= softMaxUtteranceMs + 1000,
+      softMaxUtteranceMs + 3000,
+    );
     expect(withBreath[0]?.reason).toBe("long");
-    expect(withBreath[0]?.at).toBeGreaterThanOrEqual(9480 + 300);
-    expect(withBreath[0]?.at).toBeLessThan(10_000);
+    expect(withBreath[0]?.at).toBeGreaterThanOrEqual(
+      softMaxUtteranceMs + 480 + breathMs,
+    );
+    expect(withBreath[0]?.at).toBeLessThan(softMaxUtteranceMs + 1000);
 
-    const withoutBreath = simulate(() => true, 16_000);
+    const withoutBreath = simulate(() => true, hardMaxUtteranceMs + 2000);
     expect(withoutBreath[0]).toEqual({
-      at: utteranceCommitTuning.hardMaxUtteranceMs,
+      at: hardMaxUtteranceMs,
       reason: "long",
     });
   });
 
+  it("does not cut a long question at a breath in the middle of a sentence", () => {
+    const {
+      softMaxUtteranceMs,
+      hardMaxUtteranceMs,
+      endPauseMs: pause,
+    } = utteranceCommitTuning;
+    // 区切りの長さを過ぎたあと、文の途中（文字起こしが「〜必要があると」）で 0.5 秒の
+    // 息継ぎ、そのあと 2 秒で言い終わる。
+    const breathAt = softMaxUtteranceMs + 500;
+    const endAt = softMaxUtteranceMs + 3000;
+    const commits = simulate(
+      (ms) => ms < breathAt || (ms >= breathAt + 500 && ms < endAt),
+      endAt + 3000,
+      60,
+      (ms) => ms < endAt,
+    );
+    // 文の途中の息継ぎでは切らず、言い終わってから 1 つの区切りにする。
+    expect(commits[0]?.at).toBeGreaterThanOrEqual(endAt);
+    expect(commits[0]?.at).toBeLessThan(endAt + pause + 100);
+
+    // 文の途中のまま話し続けたら、上限で切る。検出は働いているので、そのあとも
+    // 2 秒ごとの機械的な区切りにはしない。
+    const long = simulate(
+      (ms) =>
+        (ms < breathAt || ms >= breathAt + 500) &&
+        ms < hardMaxUtteranceMs + 4000,
+      hardMaxUtteranceMs + 8000,
+      60,
+      () => true,
+    );
+    expect(long[0]).toEqual({ at: hardMaxUtteranceMs, reason: "long" });
+    expect(long.some((commit) => commit.reason === "stuck")).toBe(false);
+  });
+
+  it("keeps a long interviewer question in one piece", () => {
+    // 前置きから質問の終わりまで 13 秒。途中に 0.3〜0.5 秒の息継ぎがいくつかある。
+    const commits = simulate(
+      (ms) =>
+        ms >= 500 &&
+        ms < 13_500 &&
+        !(ms >= 4000 && ms < 4400) &&
+        !(ms >= 8000 && ms < 8500) &&
+        !(ms >= 12_000 && ms < 12_350),
+      16_000,
+    );
+    expect(commits).toEqual([
+      { at: nextFrame(13_480 + endPauseMs), reason: "utterance" },
+    ]);
+  });
+
   it("falls back to fixed intervals while the detector reports speech without a break", () => {
     const { hardMaxUtteranceMs, stuckIntervalMs } = utteranceCommitTuning;
-    // 20 秒のあいだ検出が「声あり」のまま。そのあと 1.5 秒の無音、5 秒の発話、無音と続く。
+    // 区切りの上限より 6 秒長く、検出が「声あり」のまま。そのあと 1.5 秒の無音、5 秒の発話、
+    // 無音と続く。
     const commits = simulate(
-      (ms) => ms < 20_000 || (ms >= 21_500 && ms < 26_500),
-      29_000,
+      (ms) =>
+        ms < hardMaxUtteranceMs + 6000 ||
+        (ms >= hardMaxUtteranceMs + 7500 && ms < hardMaxUtteranceMs + 12_500),
+      hardMaxUtteranceMs + 15_000,
     );
     const stuckStep = stuckIntervalMs + 20;
     expect(commits).toEqual([
@@ -348,8 +417,86 @@ describe("utterance committer", () => {
       { at: hardMaxUtteranceMs + stuckStep * 2, reason: "stuck" },
       { at: hardMaxUtteranceMs + stuckStep * 3, reason: "stuck" },
       // 声の止んだところを検出できたら、言い終わりで区切る動きに戻る。
-      { at: nextFrame(26_480 + endPauseMs), reason: "utterance" },
+      {
+        at: nextFrame(hardMaxUtteranceMs + 12_480 + endPauseMs),
+        reason: "utterance",
+      },
     ]);
+  });
+
+  it("waits a little longer while the transcript ends mid-sentence", () => {
+    const { maxEndPauseMs } = utteranceCommitTuning;
+    // 「〜と言われ」まで話して 1.5 秒の間、そのあと小さな声で「ますか」。
+    const speechAt = (ms: number) =>
+      (ms >= 500 && ms < 4000) || (ms >= 5500 && ms < 6000);
+    // 文字起こしが言いかけのあいだは区切らず、終わりまで 1 つの発話にする。
+    const held = simulate(speechAt, 10_000, 60, (ms) => ms < 6200).filter(
+      (commit) => commit.reason === "utterance",
+    );
+    expect(held).toEqual([
+      { at: nextFrame(5980 + endPauseMs), reason: "utterance" },
+    ]);
+    // 言い終わった形なら、いつもどおり区切る。
+    const notHeld = simulate(speechAt, 10_000, 60, () => false);
+    expect(notHeld[0]).toEqual({
+      at: nextFrame(3980 + endPauseMs),
+      reason: "utterance",
+    });
+    // 言いかけのままでも、待つのは maxEndPauseMs まで。
+    const capped = simulate(
+      (ms) => ms >= 500 && ms < 4000,
+      10_000,
+      60,
+      () => true,
+    );
+    expect(capped[0]).toEqual({
+      at: nextFrame(3980 + maxEndPauseMs),
+      reason: "utterance",
+    });
+  });
+
+  it("cuts sooner once the transcript ends a sentence", () => {
+    const { minEndPauseMs } = utteranceCommitTuning;
+    // 「ありがとうございます。」のあと 0.8 秒あけて、質問が続く。
+    const speechAt = (ms: number) =>
+      (ms >= 500 && ms < 1500) || (ms >= 2300 && ms < 5000);
+    const commits = simulate(speechAt, 9000, 60, undefined, () => true).filter(
+      (commit) => commit.reason === "utterance",
+    );
+    // 「ありがとうございます。」と質問を、別の区切りにする。
+    expect(commits[0]).toEqual({
+      at: nextFrame(1480 + minEndPauseMs),
+      reason: "utterance",
+    });
+    expect(commits[1]).toEqual({
+      at: nextFrame(4980 + minEndPauseMs),
+      reason: "utterance",
+    });
+    // 文の終わりが見えないときは、いつもどおり 1 つの区切りのまま待つ。
+    const plain = simulate(speechAt, 9000).filter(
+      (commit) => commit.reason === "utterance",
+    );
+    expect(plain).toEqual([
+      { at: nextFrame(4980 + endPauseMs), reason: "utterance" },
+    ]);
+    expect(endsWithSentenceMark("ありがとうございます。")).toBe(true);
+    expect(endsWithSentenceMark("ございますか?")).toBe(true);
+    expect(endsWithSentenceMark("ございます")).toBe(false);
+  });
+
+  it("tells a sentence still being said from a finished one", () => {
+    expect(looksUnfinishedText("どういう人だっていうふうに言われ")).toBe(true);
+    expect(looksUnfinishedText("アルバイトとかがないときって")).toBe(true);
+    expect(
+      looksUnfinishedText("キャリアプランをお持ちなのかなと思うんですけれども"),
+    ).toBe(true);
+    expect(looksUnfinishedText("工夫していることとかってございますか?")).toBe(
+      false,
+    );
+    expect(looksUnfinishedText("自己紹介をお願いします。")).toBe(false);
+    expect(looksUnfinishedText("教えてください")).toBe(false);
+    // 文字がまだ届いていないときは待たない。
+    expect(looksUnfinishedText("")).toBe(false);
   });
 
   it("cuts at once when the speaker changes", () => {

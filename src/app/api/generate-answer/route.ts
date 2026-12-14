@@ -5,6 +5,10 @@ import { completeAnswerDraft } from "@/lib/ai/complete-answer-draft";
 import { answerHedgeAfterMs, streamMercuryStructured } from "@/lib/ai/mercury";
 import { createOpenAIClient } from "@/lib/openai/client";
 import { getServerEnv } from "@/lib/openai/env";
+import {
+  answerServiceTierOptions,
+  fastReasoningOptions,
+} from "@/lib/openai/model-options";
 import { extractPartialAnswer } from "@/lib/openai/partial-json";
 import { encodeSse } from "@/lib/openai/sse";
 import {
@@ -161,11 +165,8 @@ export async function POST(request: Request): Promise<Response> {
             model,
             instructions: buildAnswerInstructions(body.answerLanguage),
             input: buildAnswerInput(body),
-            ...(env.AI_PROVIDER === "openai" &&
-            !env.OPENAI_BASE_URL &&
-            model === "gpt-5.6-luna"
-              ? { reasoning: { effort: "none" as const } }
-              : {}),
+            ...fastReasoningOptions(env, model),
+            ...answerServiceTierOptions(env),
             text: {
               format: zodTextFormat(answerDraftSchema, "answer_draft"),
               ...(env.AI_PROVIDER === "openai"
