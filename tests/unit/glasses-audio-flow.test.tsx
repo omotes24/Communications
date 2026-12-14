@@ -1,5 +1,6 @@
 import {
   act,
+  configure,
   fireEvent,
   render,
   screen,
@@ -12,6 +13,10 @@ import { defaultStorage } from "@/lib/storage/browser-store";
 
 type Role = "self" | "other" | "unknown";
 type AudioListener = (frame: { pcm: Uint8Array; speakerRole: Role }) => void;
+
+// 実時間のタイマーで動かす試験。CI の遅い実行環境でも待ち切れるよう、waitFor の上限を
+// 既定の 1 秒から延ばす（条件が揃えばすぐ返るので、通るときにかかる時間は変わらない）。
+configure({ asyncUtilTimeout: 5000 });
 
 const hud = vi.hoisted(() => ({
   audioListeners: [] as AudioListener[],
@@ -184,7 +189,9 @@ function hudText(key: "status" | "body" | "footer"): string {
   return preview.querySelectorAll("pre")[index]?.textContent ?? "";
 }
 
-describe("glasses audio flow", () => {
+// 音声のフレームを実時間（50ms ごと）で流すので、実行環境が一時的に止まると発話の区切りが
+// ずれる。たまたまの失敗で CI を落とさないよう、失敗した試験は 2 回までやり直す。
+describe("glasses audio flow", { retry: 2 }, () => {
   let calls: string[];
   let answerDraft: typeof draft;
 

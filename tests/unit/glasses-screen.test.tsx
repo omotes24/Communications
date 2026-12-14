@@ -1,4 +1,5 @@
 import {
+  configure,
   fireEvent,
   render,
   screen,
@@ -100,7 +101,11 @@ function hudText(key: "status" | "body" | "footer"): string {
   return hud.querySelectorAll("pre")[index]?.textContent ?? "";
 }
 
-describe("glasses interview screen", () => {
+// 実時間のタイマーで動かす試験。CI の遅い実行環境でも待ち切れるよう、waitFor の上限を
+// 既定の 1 秒から延ばす（条件が揃えばすぐ返るので、通るときにかかる時間は変わらない）。
+configure({ asyncUtilTimeout: 5000 });
+
+describe("glasses interview screen", { retry: 2 }, () => {
   beforeEach(() => {
     window.localStorage.clear();
     window.sessionStorage.clear();

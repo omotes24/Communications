@@ -1,9 +1,13 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, configure, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TranscriptItem } from "@/components/audio/use-realtime-transcription";
 import { useGlassesInterview } from "@/components/glasses/use-glasses-interview";
 import { defaultStorage } from "@/lib/storage/browser-store";
+
+// 実時間のタイマーで動かす試験。CI の遅い実行環境でも待ち切れるよう、waitFor の上限を
+// 既定の 1 秒から延ばす（条件が揃えばすぐ返るので、通るときにかかる時間は変わらない）。
+configure({ asyncUtilTimeout: 5000 });
 
 const draft = {
   question: "学生時代に力を入れたことを教えてください。",

@@ -17,11 +17,17 @@ function createArtifact({
   clientUrl = serverUrl,
   serverAnonKey = "server-anon-key-with-safe-test-length",
   clientAnonKey = serverAnonKey,
+  routeHasConfig = true,
+  sharedChunkUrl,
 }: {
   serverUrl?: string;
   clientUrl?: string;
   serverAnonKey?: string;
   clientAnonKey?: string;
+  /** false: webpack moved the config module out of route.js. */
+  routeHasConfig?: boolean;
+  /** Set to write the config into .next/server/chunks with this URL. */
+  sharedChunkUrl?: string;
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "yfy-cf-config-"));
   temporaryDirectories.push(root);
@@ -40,8 +46,21 @@ function createArtifact({
     `const config={NEXT_PUBLIC_SUPABASE_URL:${JSON.stringify(url)},NEXT_PUBLIC_SUPABASE_ANON_KEY:${JSON.stringify(anonKey)}};`;
   fs.writeFileSync(
     path.join(serverDirectory, "route.js"),
-    configSource(serverUrl, serverAnonKey),
+    routeHasConfig
+      ? configSource(serverUrl, serverAnonKey)
+      : "module.exports=require('../../../../chunks/7607.js');",
   );
+  if (sharedChunkUrl !== undefined) {
+    const chunkDirectory = path.join(
+      root,
+      ".open-next/server-functions/default/.next/server/chunks",
+    );
+    fs.mkdirSync(chunkDirectory, { recursive: true });
+    fs.writeFileSync(
+      path.join(chunkDirectory, "7607.js"),
+      configSource(sharedChunkUrl, serverAnonKey),
+    );
+  }
   fs.writeFileSync(
     path.join(clientDirectory, "client.js"),
     configSource(clientUrl, clientAnonKey),
@@ -93,6 +112,46 @@ describe("Cloudflare public build config check", () => {
         /^npm run build:cloudflare:production && /,
       );
     }
+  });
+
+  it("accepts values that webpack moved from the route into a shared server chunk", () => {
+    const root = createArtifact({
+      routeHasConfig: false,
+      sharedChunkUrl: "https://server-project.invalid",
+    });
+    const result = runCheck(root);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("values hidden");
+    expect(result.stdout).not.toContain("server-project");
+  });
+
+  it("fails when no server file carries the build variables", () => {
+    const root = createArtifact({ routeHasConfig: false });
+    const result = runCheck(root);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("missing public Supabase build variable");
+  });
+
+  it("fails when a shared server chunk disagrees with the route", () => {
+    const root = createArtifact({
+      sharedChunkUrl: "https://other-project.invalid",
+    });
+    const result = runCheck(root);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("inconsistent public Supabase values");
+    expect(result.stderr).not.toContain("other-project");
+    expect(result.stderr).not.toContain("server-project");
+  });
+
+  it("fails when a shared server chunk was built with an empty value", () => {
+    const root = createArtifact({ sharedChunkUrl: "" });
+    const result = runCheck(root);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("missing public Supabase build variable");
   });
 
   it("fails when build variables were inlined as empty strings", () => {

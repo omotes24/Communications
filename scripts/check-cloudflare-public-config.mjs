@@ -47,12 +47,15 @@ function requireSingleNonEmptyValue(sources, variableName, scope) {
 
 function checkCloudflarePublicConfig(projectRoot) {
   const openNextRoot = path.join(projectRoot, ".open-next");
-  const serverRoute = path.join(
+  const serverRoot = path.join(
     openNextRoot,
     "server-functions",
     "default",
     ".next",
     "server",
+  );
+  const serverRoute = path.join(
+    serverRoot,
     "app",
     "api",
     "admin",
@@ -71,7 +74,13 @@ function checkCloudflarePublicConfig(projectRoot) {
     throw new Error("Cloudflare server artifact was not generated.");
   }
 
-  const serverSources = [fs.readFileSync(serverRoute, "utf8")];
+  // Webpack moves modules shared by several routes out of route.js and into
+  // .next/server/chunks, so the inlined values are not guaranteed to sit in
+  // any single route file. Read every server-side JavaScript file: each
+  // inlined occurrence must be non-empty and all of them must be identical.
+  const serverSources = readJavaScriptFiles(serverRoot).map((file) =>
+    fs.readFileSync(file, "utf8"),
+  );
   const clientSources = readJavaScriptFiles(clientChunks).map((file) =>
     fs.readFileSync(file, "utf8"),
   );
