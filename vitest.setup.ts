@@ -1,4 +1,12 @@
 import "@testing-library/jest-dom/vitest";
+import { afterEach } from "vitest";
+
+import { resetAppStorageStoreForTests } from "@/lib/storage/use-app-storage";
+
+// アカウントのデータはページの中で 1 つだけ持つので、試験ごとに開き直した状態に戻す。
+afterEach(() => {
+  resetAppStorageStoreForTests();
+});
 
 function createMemoryStorage(): Storage {
   const values = new Map<string, string>();

@@ -28,6 +28,7 @@ import {
   type UserProfile,
 } from "@/lib/schemas/interview";
 import { readApiJson, toClientErrorMessage } from "@/lib/api/read-api-json";
+import { findCurrentLearning } from "@/lib/storage/browser-store";
 import { useAppStorage } from "@/lib/storage/use-app-storage";
 import { cn } from "@/lib/utils";
 
@@ -160,6 +161,9 @@ export function CompanyManager() {
   const [draft, setDraft] = useState<CompanyProfile>(
     createEmptyCompanyProfile(),
   );
+  // 保存してある、いま開いている会社スロット（学習済みかどうかは保存した内容で見る）。
+  const draftCompany =
+    storage.companies.find((company) => company.id === draft.id) ?? null;
   const [autoSelectedCompanyId, setAutoSelectedCompanyId] = useState<
     string | null
   >(null);
@@ -446,14 +450,14 @@ export function CompanyManager() {
                       <span
                         className={cn(
                           "text-[11px] font-semibold",
-                          storage.learning?.companyId === company.id
+                          findCurrentLearning(storage, company)
                             ? "text-emerald-700"
                             : draft.id === company.id
                               ? "text-[#6e6e73]"
                               : "text-[#86868b]",
                         )}
                       >
-                        {storage.learning?.companyId === company.id
+                        {findCurrentLearning(storage, company)
                           ? "学習済み"
                           : "未学習"}
                       </span>
@@ -684,12 +688,12 @@ export function CompanyManager() {
               <p
                 className={cn(
                   "mt-4 inline-flex rounded-full px-3 py-1.5 text-xs font-semibold",
-                  storage.learning?.companyId === draft.id
+                  findCurrentLearning(storage, draftCompany)
                     ? "bg-emerald-50 text-emerald-800"
                     : "bg-neutral-100 text-neutral-600",
                 )}
               >
-                {storage.learning?.companyId === draft.id
+                {findCurrentLearning(storage, draftCompany)
                   ? "この会社は学習済み"
                   : "この会社は未学習"}
               </p>

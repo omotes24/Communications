@@ -36,7 +36,7 @@ import {
   matchSpokenPosition,
 } from "@/lib/glasses/prompter";
 import { buildCueQuestion, topicOverlap } from "@/lib/glasses/question-cue";
-import { findLearning } from "@/lib/storage/browser-store";
+import { findCurrentLearning } from "@/lib/storage/browser-store";
 import { useAppStorage } from "@/lib/storage/use-app-storage";
 
 /**
@@ -311,8 +311,9 @@ export function useGlassesInterview({
     () => (activeCompany ? [activeCompany] : activeCompanies),
     [activeCompany, activeCompanies],
   );
-  // 面接前学習は会社ごとに保存してあり、選んでいる会社のぶんだけを使う。
-  const learning = findLearning(storage, activeCompany?.id ?? null, "ja");
+  // 面接前学習は会社ごとに保存してあり、選んでいる会社のぶんだけを使う。学習のあとに
+  // 会社スロットを書き換えていたら、古い内容の学習なので使わない。
+  const learning = findCurrentLearning(storage, activeCompany, "ja");
   const learningBrief = learning?.brief ?? "";
 
   useEffect(() => {
@@ -983,7 +984,7 @@ export function useGlassesInterview({
     selectedProfileIds: activeProfiles.map((profile) => profile.id),
     /** 面接前学習を済ませてある会社スロット。 */
     learnedCompanyIds: storage.companies
-      .filter((company) => findLearning(storage, company.id, "ja"))
+      .filter((company) => findCurrentLearning(storage, company, "ja"))
       .map((company) => company.id),
     activeCompany,
     companyName: activeCompany?.companyName || activeCompany?.label || "",

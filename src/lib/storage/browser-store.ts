@@ -462,15 +462,56 @@ export function saveLearning(
   };
 }
 
-export function clearLearning(storage: AppStorage): AppStorage {
-  const current = storage.learning;
+/**
+ * 面接前学習を消す。会社（と言語）を指定すると、その会社の学習を消す。指定がなければ、
+ * いま使っている学習を消す。
+ */
+export function clearLearning(
+  storage: AppStorage,
+  companyId?: string | null,
+  language: PreInterviewLearning["language"] = "ja",
+): AppStorage {
+  const target = companyId ? { companyId, language } : storage.learning;
+  if (!target) {
+    return { ...storage, learning: null };
+  }
+  const matches = (item: PreInterviewLearning) =>
+    item.companyId === target.companyId && item.language === target.language;
   return {
     ...storage,
-    learning: null,
-    learnings: current
-      ? storage.learnings.filter((item) => !isSameLearningSlot(item, current))
-      : storage.learnings,
+    learning:
+      storage.learning && matches(storage.learning) ? null : storage.learning,
+    learnings: storage.learnings.filter((item) => !matches(item)),
   };
+}
+
+/**
+ * 面接前学習が、会社スロットのいまの内容から作ったものか。学習のあとに会社スロットを
+ * 書き換えていたら（同じスロットに別の会社を調べ直したなど）、古い内容の学習なので使わない。
+ */
+export function isLearningUpToDate(
+  learning: PreInterviewLearning,
+  company: CompanyProfile | null,
+): boolean {
+  if (!company) {
+    return true;
+  }
+  const learnedAt = Date.parse(learning.learnedAt);
+  const updatedAt = Date.parse(company.updatedAt);
+  if (Number.isNaN(learnedAt) || Number.isNaN(updatedAt)) {
+    return true;
+  }
+  return learnedAt >= updatedAt;
+}
+
+/** 会社の面接前学習のうち、会社スロットのいまの内容から作ったもの。 */
+export function findCurrentLearning(
+  storage: AppStorage,
+  company: CompanyProfile | null,
+  language: PreInterviewLearning["language"] = "ja",
+): PreInterviewLearning | null {
+  const learning = findLearning(storage, company?.id ?? null, language);
+  return learning && isLearningUpToDate(learning, company) ? learning : null;
 }
 
 export function removeCompanyLearnings(

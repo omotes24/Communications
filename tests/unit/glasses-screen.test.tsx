@@ -55,10 +55,12 @@ function buildStorage() {
     id: "profile-b",
     label: "起業のこと",
   });
+  // 学習（12/13 10:00）より前に保存した会社スロット。
   storage = upsertCompany(storage, {
     ...createEmptyCompanyProfile(),
     id: "company-a",
     companyName: "三井住友信託銀行",
+    updatedAt: "2026-12-13T09:00:00.000Z",
   });
   storage = upsertCompany(storage, {
     ...createEmptyCompanyProfile(),

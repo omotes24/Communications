@@ -3,7 +3,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   defaultStorage,
+  findLearning,
   saveAppStorage,
+  setActiveCompany,
   upsertCompany,
   upsertProfile,
 } from "@/lib/storage/browser-store";
@@ -11,6 +13,7 @@ import { useAppStorage } from "@/lib/storage/use-app-storage";
 import {
   createEmptyCompanyProfile,
   createEmptyUserProfile,
+  type AppStorage,
 } from "@/lib/schemas/interview";
 
 function jsonResponse(body: unknown, init?: ResponseInit) {
@@ -19,6 +22,45 @@ function jsonResponse(body: unknown, init?: ResponseInit) {
     headers: { "Content-Type": "application/json" },
   });
 }
+
+/** サーバー（Supabase）の代わり。PUT で受け取った内容を、次の GET で返す。 */
+function createCloud(initial: AppStorage) {
+  let current = initial;
+  const fetchMock = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async (input, init) => {
+      if (String(input) !== "/api/storage") {
+        return jsonResponse({});
+      }
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as
+          | AppStorage
+          | { storage: AppStorage };
+        current = "profiles" in body ? body : body.storage;
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({
+        storage: current,
+        hasCloudData: true,
+        importedLocalStorage: false,
+      });
+    });
+  return {
+    get: () => current,
+    set: (next: AppStorage) => {
+      current = next;
+    },
+    fetchMock,
+  };
+}
+
+const vrainSlot = {
+  ...createEmptyCompanyProfile(),
+  id: "company-a",
+  label: "VRAIN Solution 調査メモ",
+  companyName: "VRAIN Solution",
+  updatedAt: "2026-12-14T02:55:00.000Z",
+};
 
 describe("useAppStorage", () => {
   beforeEach(() => {
@@ -161,6 +203,89 @@ describe("useAppStorage", () => {
     expect(secondHook.result.current.activeCompany?.id).toBe("company-b");
     expect(secondHook.result.current.activeCompany?.companyName).toBe(
       "三菱UFJ銀行",
+    );
+  });
+
+  it("shares one copy of the data with every part of the page", async () => {
+    createCloud(upsertCompany(defaultStorage, vrainSlot));
+    const header = renderHook(() => useAppStorage());
+    const panel = renderHook(() => useAppStorage());
+    await waitFor(() => expect(panel.result.current.ready).toBe(true));
+
+    // 会社スロットを書き換えると、同じページのほかの部品にもすぐ届く。
+    act(() => {
+      header.result.current.actions.saveCompany({
+        ...vrainSlot,
+        label: "CO_三井住友信託銀行",
+        companyName: "CO_三井住友信託銀行",
+      });
+    });
+    expect(panel.result.current.activeCompany?.companyName).toBe(
+      "CO_三井住友信託銀行",
+    );
+  });
+
+  it("saves a change on top of newer data saved from another device", async () => {
+    const cloud = createCloud(upsertCompany(defaultStorage, vrainSlot));
+    const { result } = renderHook(() => useAppStorage());
+    await waitFor(() => expect(result.current.ready).toBe(true));
+
+    // 別の画面（別の端末）で、同じ会社スロットを三井住友信託銀行に書き換えた。
+    cloud.set(
+      upsertCompany(cloud.get(), {
+        ...vrainSlot,
+        label: "CO_三井住友信託銀行",
+        companyName: "CO_三井住友信託銀行",
+        updatedAt: "2026-12-15T05:38:00.000Z",
+      }),
+    );
+    // この画面は書き換える前のコピーのまま、学習を保存する。
+    act(() => {
+      result.current.actions.saveLearning({
+        brief: "結論から話す。",
+        keyPoints: [],
+        caution: null,
+        learnedAt: "2026-12-15T05:40:00.000Z",
+        companyId: "company-a",
+        language: "ja",
+      });
+    });
+
+    // 古いコピーで書き戻さず、新しい内容の上に学習を足して保存する。
+    await waitFor(() =>
+      expect(result.current.activeCompany?.companyName).toBe(
+        "CO_三井住友信託銀行",
+      ),
+    );
+    expect(cloud.get().companies[0]?.companyName).toBe("CO_三井住友信託銀行");
+    expect(findLearning(cloud.get(), "company-a")?.brief).toBe(
+      "結論から話す。",
+    );
+  });
+
+  it("picks up a change made on another device when the page is shown again", async () => {
+    const other = {
+      ...createEmptyCompanyProfile(),
+      id: "company-b",
+      companyName: "三井住友信託銀行",
+    };
+    const cloud = createCloud(
+      setActiveCompany(
+        upsertCompany(upsertCompany(defaultStorage, vrainSlot), other),
+        "company-a",
+      ),
+    );
+    const { result } = renderHook(() => useAppStorage());
+    await waitFor(() => expect(result.current.ready).toBe(true));
+    expect(result.current.activeCompany?.id).toBe("company-a");
+
+    // スマホ（グラスの画面）で会社を選び直した。
+    cloud.set(setActiveCompany(cloud.get(), "company-b"));
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() =>
+      expect(result.current.activeCompany?.id).toBe("company-b"),
     );
   });
 });

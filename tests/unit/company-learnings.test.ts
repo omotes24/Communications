@@ -9,7 +9,9 @@ import {
 import {
   clearLearning,
   defaultStorage,
+  findCurrentLearning,
   findLearning,
+  isLearningUpToDate,
   removeCompanyLearnings,
   saveLearning,
   setActiveCompany,
@@ -112,6 +114,39 @@ describe("company learnings", () => {
     expect(findLearning(storage, "b")).toBeNull();
     expect(findLearning(storage, "a")?.brief).toBe("A社メモ");
     expect(clearLearning(defaultStorage).learnings).toEqual([]);
+  });
+
+  it("clears the learning of the company asked for", () => {
+    let storage = saveLearning(base, learning("a", "A社メモ"));
+    storage = saveLearning(storage, learning("b", "B社メモ"));
+    // いま使っている学習（B 社）ではなく、画面で選んでいる A 社の学習を消す。
+    storage = clearLearning(storage, "a", "ja");
+    expect(findLearning(storage, "a")).toBeNull();
+    expect(findLearning(storage, "b")?.brief).toBe("B社メモ");
+    expect(storage.learning?.companyId).toBe("b");
+  });
+
+  it("does not use a learning made before the company slot was rewritten", () => {
+    const rewritten = {
+      ...company("a", "CO_三井住友信託銀行"),
+      updatedAt: "2026-12-15T05:38:00.000Z",
+    };
+    const storage = saveLearning(
+      { ...base, companies: [rewritten, company("b", "B社")] },
+      learning("a", "VRAIN Solution の理解メモ"),
+    );
+    // 学習（12/13 09:00）のあとに、同じスロットを別の会社に書き換えた。
+    expect(isLearningUpToDate(storage.learning!, rewritten)).toBe(false);
+    expect(findLearning(storage, "a")).not.toBeNull();
+    expect(findCurrentLearning(storage, rewritten)).toBeNull();
+    // 書き換えたあとに学習し直したものは使う。
+    const relearned = saveLearning(storage, {
+      ...learning("a", "三井住友信託銀行の理解メモ"),
+      learnedAt: "2026-12-15T05:45:00.000Z",
+    });
+    expect(findCurrentLearning(relearned, rewritten)?.brief).toBe(
+      "三井住友信託銀行の理解メモ",
+    );
   });
 
   it("drops learnings of a deleted company", () => {

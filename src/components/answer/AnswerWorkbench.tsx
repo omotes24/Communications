@@ -26,6 +26,7 @@ import {
   type QuestionCategory,
   type QuestionClassification,
 } from "@/lib/schemas/interview";
+import { findCurrentLearning } from "@/lib/storage/browser-store";
 import { useAppStorage } from "@/lib/storage/use-app-storage";
 import {
   areSimilarTranscriptSubmitFingerprints,
@@ -232,12 +233,9 @@ export function AnswerWorkbench({
     [activeCompany, activeCompanies],
   );
 
+  // いま選んでいる会社の、いまの内容から作った面接前学習だけを使う。
   const activeLearningBrief =
-    storage.learning?.companyId &&
-    storage.learning?.language === answerLanguage &&
-    storage.learning.companyId === activeCompany?.id
-      ? storage.learning.brief
-      : "";
+    findCurrentLearning(storage, activeCompany, answerLanguage)?.brief ?? "";
 
   const updateTurn = useCallback(
     (
