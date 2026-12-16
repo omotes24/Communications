@@ -10,6 +10,7 @@ import {
 import type { RealtimeTranscriptionDelay } from "@/lib/openai/transcription-delay";
 import {
   formatTranscriptItemsForReading,
+  heardContextFor,
   mergeTranscriptItemsForReading,
 } from "@/components/audio/transcript-items";
 import {
@@ -32,6 +33,14 @@ import {
 } from "@/lib/audio/media";
 import { cn } from "@/lib/utils";
 
+/**
+ * 言い終わる前の文字起こしが質問として完結した形のとき、声がこの時間止んでいたら、
+ * 言い終わったとみなして質問を送る。
+ */
+const questionCuePauseMs = 500;
+/** 声が止んだかを確かめ直す間隔。 */
+const questionCueCheckMs = 100;
+
 const transcriptionDelayOptions: Array<{
   value: RealtimeTranscriptionDelay;
   label: string;
@@ -42,7 +51,11 @@ const transcriptionDelayOptions: Array<{
 ];
 
 type AudioCapturePanelProps = {
-  onRemoteTranscript?: (text: string) => void;
+  /**
+   * 聞き取った質問を渡す。heardContext は、質問を含む相手の発話（質問を発話の途中から
+   * 切り出したときに、何について聞かれているかを補うためのもの。無ければ渡さない）。
+   */
+  onRemoteTranscript?: (text: string, heardContext?: string) => void;
   autoSubmitRemoteFinal?: boolean;
   questionLocked?: boolean;
   questionCycle?: number;
@@ -63,6 +76,7 @@ export function AudioCapturePanel({
   compact = false,
 }: AudioCapturePanelProps) {
   const transcription = useRealtimeTranscription();
+  const quietMs = transcription.quietMs;
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [activeSource, setActiveSource] = useState<"remote" | "local" | null>(
@@ -78,9 +92,11 @@ export function AudioCapturePanel({
   const lastAutoSubmittedAtRef = useRef(0);
   const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
   const transcriptStickToBottomRef = useRef(true);
-  const latestRemoteCandidateRef = useRef<{ id: string; text: string } | null>(
-    null,
-  );
+  const latestRemoteCandidateRef = useRef<{
+    id: string;
+    text: string;
+    heard: string;
+  } | null>(null);
   const latestRemoteTranscriptTextRef = useRef("");
   const resumeBaselineTextRef = useRef("");
 
@@ -169,7 +185,7 @@ export function AudioCapturePanel({
   }, [clearPendingRemoteSubmitTimers, questionCycle]);
 
   const submitRemoteTranscript = useCallback(
-    (id: string, text: string, enforceAutoSubmitGap: boolean) => {
+    (id: string, text: string, enforceAutoSubmitGap: boolean, heard = "") => {
       if (!onRemoteTranscript || questionLocked) {
         return;
       }
@@ -205,7 +221,7 @@ export function AudioCapturePanel({
       lastAutoSubmittedAtRef.current = now;
       resumeBaselineTextRef.current =
         latestRemoteTranscriptTextRef.current || normalizedText;
-      onRemoteTranscript(normalizedText);
+      onRemoteTranscript(normalizedText, heard || undefined);
     },
     [onRemoteTranscript, questionLocked],
   );
@@ -239,9 +255,17 @@ export function AudioCapturePanel({
     ) {
       return;
     }
+    // 質問は発話の途中から切り出すことがある。何について聞かれているかを回答案の生成が
+    // 取り違えないよう、質問を含む発話を添える。
+    const heard = heardContextFor(
+      latestRemoteItem,
+      transcription.items,
+      normalizedText,
+    );
     latestRemoteCandidateRef.current = {
       id: latestRemoteItem.id,
       text: normalizedText,
+      heard,
     };
 
     if (latestRemoteItem.final) {
@@ -249,14 +273,14 @@ export function AudioCapturePanel({
         return;
       }
       clearPendingRemoteSubmitTimers();
-      submitRemoteTranscript(latestRemoteItem.id, normalizedText, false);
+      submitRemoteTranscript(latestRemoteItem.id, normalizedText, false, heard);
       return;
     }
 
-    if (
-      isCompleteQuestion &&
-      !pendingQuestionCueSubmitTimerRef.current
-    ) {
+    if (isCompleteQuestion && !pendingQuestionCueSubmitTimerRef.current) {
+      // 言い終わる前の文字起こしが、質問として完結した形になった。話が続くかもしれない
+      // ので少し待ってから送る。声が止んだことを音量で確かめられたら、待ち切らずに送る
+      // （音量を測れないときは、決まった時間だけ待つ）。
       const remainingGapMs =
         remoteTranscriptMinimumAutoSubmitGapMs -
         (Date.now() - lastAutoSubmittedAtRef.current);
@@ -264,13 +288,38 @@ export function AudioCapturePanel({
         remoteTranscriptQuestionCueDelayMs,
         remainingGapMs,
       );
-      pendingQuestionCueSubmitTimerRef.current = window.setTimeout(() => {
+      const firstSeenAt = Date.now();
+      const submitWhenSettled = () => {
         pendingQuestionCueSubmitTimerRef.current = null;
-        const candidate = latestRemoteCandidateRef.current;
-        if (candidate) {
-          submitRemoteTranscript(candidate.id, candidate.text, true);
+        const waitedMs = Date.now() - firstSeenAt;
+        const quiet = quietMs();
+        const speakerPaused = quiet !== null && quiet >= questionCuePauseMs;
+        if (
+          waitedMs >= submitDelayMs ||
+          (speakerPaused && waitedMs >= remainingGapMs)
+        ) {
+          const candidate = latestRemoteCandidateRef.current;
+          if (candidate) {
+            submitRemoteTranscript(
+              candidate.id,
+              candidate.text,
+              true,
+              candidate.heard,
+            );
+          }
+          return;
         }
-      }, submitDelayMs);
+        pendingQuestionCueSubmitTimerRef.current = window.setTimeout(
+          submitWhenSettled,
+          quiet === null
+            ? submitDelayMs - waitedMs
+            : Math.min(questionCueCheckMs, submitDelayMs - waitedMs),
+        );
+      };
+      pendingQuestionCueSubmitTimerRef.current = window.setTimeout(
+        submitWhenSettled,
+        quietMs() === null ? submitDelayMs : questionCueCheckMs,
+      );
     }
   }, [
     autoSubmitRemoteFinal,
@@ -278,8 +327,10 @@ export function AudioCapturePanel({
     getTextAfterResumeBaseline,
     onRemoteTranscript,
     questionLocked,
+    quietMs,
     submitRemoteTranscript,
     transcriptItemsForReading,
+    transcription.items,
   ]);
 
   useEffect(() => {
@@ -294,7 +345,10 @@ export function AudioCapturePanel({
       const stream = await requestMicrophone();
       setLocalStream(stream);
       setActiveSource("local");
-      await transcription.start(stream, "local", { transcriptionDelay });
+      await transcription.start(stream, "local", {
+        transcriptionDelay,
+        commitMode: "utterance",
+      });
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "マイク取得エラー");
     }
@@ -307,7 +361,12 @@ export function AudioCapturePanel({
       const stream = await requestDisplayAudio();
       setRemoteStream(stream);
       setActiveSource("remote");
-      await transcription.start(stream, "remote", { transcriptionDelay });
+      // 話の切れ目で確定する。一定間隔で機械的に区切ると単語の途中で切れて、質問の文が
+      // 崩れやすい（グラスの面接画面と同じ区切り方）。
+      await transcription.start(stream, "remote", {
+        transcriptionDelay,
+        commitMode: "utterance",
+      });
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "画面音声取得エラー");
     }

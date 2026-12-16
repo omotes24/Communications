@@ -169,7 +169,7 @@ export function extractOpenAIUsage(value: unknown): UsageParts {
 
   const record = usage as Record<string, unknown>;
   // Responses API は input_tokens / output_tokens、Chat Completions
-  // （Mercury など OpenAI 互換 API）は prompt_tokens / completion_tokens を返す。
+  // （OPENAI_BASE_URL で指す OpenAI 互換 API）は prompt_tokens / completion_tokens を返す。
   const inputDetails = toRecord(
     record.input_tokens_details ?? record.prompt_tokens_details,
   );

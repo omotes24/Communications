@@ -20,11 +20,51 @@ const storageSelect = {
   messages: "id, session_id, role, message_type, content, model, created_at",
 };
 
-export async function loadCloudStorage(userId: string): Promise<{
+export type CloudStorageSnapshot = {
   storage: AppStorage;
   hasCloudData: boolean;
   importedLocalStorage: boolean;
-}> {
+  /**
+   * 保存のたびに変わる印（user_settings の更新時刻）。まだ何も保存していなければ null。
+   * 画面は、これが前と同じなら読み直さない。
+   */
+  revision: string | null;
+};
+
+/** 保存で消す行（利用者が削除したスロットと履歴）。 */
+export type CloudStorageDeletions = {
+  profileIds?: string[];
+  companyIds?: string[];
+  historyIds?: string[];
+};
+
+/** いまの印だけを読む（全体を読むより軽い）。 */
+export async function loadCloudStorageRevision(
+  userId: string,
+): Promise<string | null> {
+  const supabase = createSupabaseServiceClient();
+  const { data, error } = await supabase
+    .from("user_settings")
+    .select("updated_at")
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (error) {
+    throw error;
+  }
+  return toRevision(data);
+}
+
+function toRevision(row: unknown): string | null {
+  const value =
+    row && typeof row === "object"
+      ? (row as { updated_at?: unknown }).updated_at
+      : null;
+  return typeof value === "string" && value ? value : null;
+}
+
+export async function loadCloudStorage(
+  userId: string,
+): Promise<CloudStorageSnapshot> {
   const supabase = createSupabaseServiceClient();
   const [personalSlots, companySlots, sessions, messages, settings, imports] =
     await Promise.all([
@@ -51,7 +91,7 @@ export async function loadCloudStorage(userId: string): Promise<{
         .order("created_at", { ascending: true }),
       supabase
         .from("user_settings")
-        .select("settings")
+        .select("settings, updated_at")
         .eq("user_id", userId)
         .maybeSingle(),
       supabase
@@ -114,13 +154,24 @@ export async function loadCloudStorage(userId: string): Promise<{
       history.length > 0 ||
       Boolean(settings.data),
     importedLocalStorage: Boolean(imports.data?.length),
+    revision: toRevision(settings.data),
   };
 }
 
+/**
+ * 保存する。届いた内容のうち、サーバーの内容から変わった行だけを書く。
+ *
+ * 届いた内容に無いスロットは消さない（古い画面からの保存で、ほかの端末で足したスロットを
+ * 消さないため）。消すのは deleted で名指しされた行だけ。以前は消す手段がなく、画面で
+ * 削除したスロットや履歴が、次に読み込むと戻っていた。
+ */
 export async function saveCloudStorage(
   userId: string,
   storage: AppStorage,
-  options: { allowEmptyOverwrite?: boolean } = {},
+  options: {
+    allowEmptyOverwrite?: boolean;
+    deleted?: CloudStorageDeletions;
+  } = {},
 ): Promise<void> {
   const supabase = createSupabaseServiceClient();
   const parsed = appStorageSchema.parse(storage);
@@ -128,8 +179,35 @@ export async function saveCloudStorage(
     ? null
     : await loadCloudStorage(userId);
 
+  // 消すと名指しされても、届いた内容にまだ入っている行は消さない（食い違った指定で
+  // 使っているスロットを消さない）。
+  const deletedProfileIds = idsToDelete(
+    options.deleted?.profileIds,
+    parsed.profiles,
+    existing?.storage.profiles ?? [],
+  );
+  const deletedCompanyIds = idsToDelete(
+    options.deleted?.companyIds,
+    parsed.companies,
+    existing?.storage.companies ?? [],
+  );
+  const deletedHistoryIds = idsToDelete(
+    options.deleted?.historyIds,
+    parsed.history,
+    existing?.storage.history ?? [],
+  );
+
   if (!options.allowEmptyOverwrite && !hasMeaningfulAppStorage(parsed)) {
-    if (existing && hasMeaningfulAppStorage(existing.storage)) {
+    // 最後の 1 件を削除して空になるのは正しい操作。削除したぶんを除いても中身が残るのに
+    // 空の内容が届いたときだけ、読み込みに失敗した画面からの保存とみなして止める。
+    const remaining = existing
+      ? withoutDeleted(existing.storage, {
+          profileIds: deletedProfileIds,
+          companyIds: deletedCompanyIds,
+          historyIds: deletedHistoryIds,
+        })
+      : null;
+    if (remaining && hasMeaningfulAppStorage(remaining)) {
       throw new Error(
         "既存のクラウドデータがあるため、空のデータでは上書きしません。",
       );
@@ -141,135 +219,113 @@ export async function saveCloudStorage(
     Boolean(options.allowEmptyOverwrite),
   );
 
-  const profilesToPersist = options.allowEmptyOverwrite
-    ? parsed.profiles
-    : mergeById(parsed.profiles, existing?.storage.profiles ?? []);
-  const companiesToPersist = options.allowEmptyOverwrite
-    ? parsed.companies
-    : mergeById(parsed.companies, existing?.storage.companies ?? []);
-
-  const { error: profileError } = await supabase.from("profiles").upsert(
-    {
-      user_id: userId,
-      display_name:
-        parsed.profiles.find((profile) => profile.id === parsed.activeProfileId)
-          ?.label ??
-        parsed.profiles[0]?.label ??
-        "",
-    },
-    { onConflict: "user_id" },
+  const profilesToWrite = changedItems(
+    parsed.profiles,
+    existing?.storage.profiles ?? [],
   );
-  if (profileError) {
-    throw profileError;
-  }
+  const companiesToWrite = changedItems(
+    parsed.companies,
+    existing?.storage.companies ?? [],
+  );
+  // 履歴は書き換えないので、サーバーにまだ無いものだけを足す。
+  const existingHistoryIds = new Set(
+    (existing?.storage.history ?? []).map((record) => record.id),
+  );
+  const historyToWrite = parsed.history.filter(
+    (record) => !existingHistoryIds.has(record.id),
+  );
 
   if (options.allowEmptyOverwrite) {
     await deleteUserRows(userId);
   }
 
-  if (profilesToPersist.length > 0) {
-    const { error } = await supabase.from("personal_slots").upsert(
-      profilesToPersist.map((profile) => ({
-        id: profile.id,
+  const writes: Array<PromiseLike<{ error: unknown }>> = [
+    supabase.from("profiles").upsert(
+      {
         user_id: userId,
-        name: profile.label,
-        content: profile,
-        excluded_content: profile.forbiddenInformation,
-        created_at: profile.createdAt,
-        updated_at: profile.updatedAt,
-      })),
-      { onConflict: "id" },
+        display_name:
+          parsed.profiles.find(
+            (profile) => profile.id === parsed.activeProfileId,
+          )?.label ??
+          parsed.profiles[0]?.label ??
+          "",
+      },
+      { onConflict: "user_id" },
+    ),
+  ];
+
+  if (deletedProfileIds.length > 0) {
+    writes.push(
+      supabase
+        .from("personal_slots")
+        .delete()
+        .eq("user_id", userId)
+        .in("id", deletedProfileIds),
     );
-    if (error) {
-      throw error;
-    }
+  }
+  if (deletedCompanyIds.length > 0) {
+    writes.push(
+      supabase
+        .from("company_slots")
+        .delete()
+        .eq("user_id", userId)
+        .in("id", deletedCompanyIds),
+    );
+  }
+  if (deletedHistoryIds.length > 0) {
+    writes.push(deleteHistory(userId, deletedHistoryIds));
   }
 
-  if (companiesToPersist.length > 0) {
-    const { error } = await supabase.from("company_slots").upsert(
-      companiesToPersist.map((company) => ({
-        id: company.id,
-        user_id: userId,
-        company_name: company.companyName,
-        website_url: firstUrl(company.researchInput),
-        recruitment_url: company.researchSources[0] ?? "",
-        course_name: company.targetRole,
-        source_content: company.researchInput,
-        research_summary: company.researchSummary,
-        jobtrack_catalog_ref: company.jobtrackCatalogRef,
-        detailed_notes: { profile: company },
-        created_at: company.createdAt,
-        updated_at: company.updatedAt,
-      })),
-      { onConflict: "id" },
-    );
-    if (error) {
-      throw error;
-    }
-  }
-
-  if (parsed.history.length > 0) {
-    const { error: sessionsError } = await supabase
-      .from("interview_sessions")
-      .upsert(
-        parsed.history.map((record) => ({
-          id: record.id,
+  if (profilesToWrite.length > 0) {
+    writes.push(
+      supabase.from("personal_slots").upsert(
+        profilesToWrite.map((profile) => ({
+          id: profile.id,
           user_id: userId,
-          title: record.question.slice(0, 80),
-          started_at: record.createdAt,
-          ended_at: record.createdAt,
-          explicitly_saved: true,
-          created_at: record.createdAt,
-          updated_at: record.createdAt,
+          name: profile.label,
+          content: profile,
+          excluded_content: profile.forbiddenInformation,
+          created_at: profile.createdAt,
+          updated_at: profile.updatedAt,
         })),
         { onConflict: "id" },
-      );
-    if (sessionsError) {
-      throw sessionsError;
-    }
+      ),
+    );
+  }
 
-    const sessionIds = parsed.history.map((record) => record.id);
-    const { error: deleteMessagesError } = await supabase
-      .from("interview_messages")
-      .delete()
-      .eq("user_id", userId)
-      .in("session_id", sessionIds);
-    if (deleteMessagesError) {
-      throw deleteMessagesError;
-    }
+  if (companiesToWrite.length > 0) {
+    writes.push(
+      supabase.from("company_slots").upsert(
+        companiesToWrite.map((company) => ({
+          id: company.id,
+          user_id: userId,
+          company_name: company.companyName,
+          website_url: firstUrl(company.researchInput),
+          recruitment_url: company.researchSources[0] ?? "",
+          course_name: company.targetRole,
+          source_content: company.researchInput,
+          research_summary: company.researchSummary,
+          jobtrack_catalog_ref: company.jobtrackCatalogRef,
+          detailed_notes: { profile: company },
+          created_at: company.createdAt,
+          updated_at: company.updatedAt,
+        })),
+        { onConflict: "id" },
+      ),
+    );
+  }
 
-    const { error: messagesError } = await supabase
-      .from("interview_messages")
-      .insert(
-        parsed.history.flatMap((record) => [
-          {
-            user_id: userId,
-            session_id: record.id,
-            role: "user",
-            message_type: "question",
-            content: record.question,
-            created_at: record.createdAt,
-          },
-          {
-            user_id: userId,
-            session_id: record.id,
-            role: "assistant",
-            message_type: "answer",
-            content: JSON.stringify({
-              answer: record.answer,
-              talkingPoints: record.talkingPoints,
-              evidenceUsed: record.evidenceUsed,
-              mode: record.mode,
-            }),
-            created_at: record.createdAt,
-          },
-        ]),
-      );
-    if (messagesError) {
-      throw messagesError;
+  if (historyToWrite.length > 0) {
+    writes.push(writeHistory(userId, historyToWrite));
+  }
+
+  for (const result of await Promise.all(writes)) {
+    if (result.error) {
+      throw result.error;
     }
   }
 
+  // 設定は最後に書く。ここで保存の印（更新時刻）が変わり、ほかの画面が読み直す。
   const { error: settingsError } = await supabase.from("user_settings").upsert(
     {
       user_id: userId,
@@ -289,6 +345,95 @@ export async function saveCloudStorage(
   if (settingsError) {
     throw settingsError;
   }
+}
+
+/** 履歴を消す。本文（interview_messages）を先に消してから、セッションを消す。 */
+async function deleteHistory(
+  userId: string,
+  sessionIds: string[],
+): Promise<{ error: unknown }> {
+  const supabase = createSupabaseServiceClient();
+  const { error: messagesError } = await supabase
+    .from("interview_messages")
+    .delete()
+    .eq("user_id", userId)
+    .in("session_id", sessionIds);
+  if (messagesError) {
+    return { error: messagesError };
+  }
+  const { error } = await supabase
+    .from("interview_sessions")
+    .delete()
+    .eq("user_id", userId)
+    .in("id", sessionIds);
+  return { error };
+}
+
+/** 履歴を足す。同じ ID の本文が残っていれば入れ直す（本文が二重にならないように）。 */
+async function writeHistory(
+  userId: string,
+  records: SessionRecord[],
+): Promise<{ error: unknown }> {
+  const supabase = createSupabaseServiceClient();
+  const { error: sessionsError } = await supabase
+    .from("interview_sessions")
+    .upsert(
+      records.map((record) => ({
+        id: record.id,
+        user_id: userId,
+        title: record.question.slice(0, 80),
+        started_at: record.createdAt,
+        ended_at: record.createdAt,
+        explicitly_saved: true,
+        created_at: record.createdAt,
+        updated_at: record.createdAt,
+      })),
+      { onConflict: "id" },
+    );
+  if (sessionsError) {
+    return { error: sessionsError };
+  }
+
+  const { error: deleteMessagesError } = await supabase
+    .from("interview_messages")
+    .delete()
+    .eq("user_id", userId)
+    .in(
+      "session_id",
+      records.map((record) => record.id),
+    );
+  if (deleteMessagesError) {
+    return { error: deleteMessagesError };
+  }
+
+  const { error: messagesError } = await supabase
+    .from("interview_messages")
+    .insert(
+      records.flatMap((record) => [
+        {
+          user_id: userId,
+          session_id: record.id,
+          role: "user",
+          message_type: "question",
+          content: record.question,
+          created_at: record.createdAt,
+        },
+        {
+          user_id: userId,
+          session_id: record.id,
+          role: "assistant",
+          message_type: "answer",
+          content: JSON.stringify({
+            answer: record.answer,
+            talkingPoints: record.talkingPoints,
+            evidenceUsed: record.evidenceUsed,
+            mode: record.mode,
+          }),
+          created_at: record.createdAt,
+        },
+      ]),
+    );
+  return { error: messagesError };
 }
 
 export async function importLocalStorageOnce({
@@ -449,9 +594,52 @@ function hasMeaningfulAppStorage(storage: AppStorage): boolean {
   );
 }
 
-function mergeById<T extends { id: string }>(primary: T[], fallback: T[]): T[] {
-  const ids = new Set(primary.map((item) => item.id));
-  return [...primary, ...fallback.filter((item) => !ids.has(item.id))];
+/** サーバーに無いか、サーバーの内容と違う行。 */
+function changedItems<T extends { id: string }>(next: T[], existing: T[]): T[] {
+  const existingById = new Map(
+    existing.map((item) => [item.id, JSON.stringify(item)]),
+  );
+  return next.filter(
+    (item) => existingById.get(item.id) !== JSON.stringify(item),
+  );
+}
+
+/** 名指しされた行と、消した会社の面接前学習を除いた内容。 */
+function withoutDeleted(
+  storage: AppStorage,
+  deleted: Required<CloudStorageDeletions>,
+): AppStorage {
+  const profileIds = new Set(deleted.profileIds);
+  const companyIds = new Set(deleted.companyIds);
+  const historyIds = new Set(deleted.historyIds);
+  const ofDeletedCompany = (learning: { companyId: string | null }) =>
+    learning.companyId !== null && companyIds.has(learning.companyId);
+  return {
+    ...storage,
+    profiles: storage.profiles.filter((item) => !profileIds.has(item.id)),
+    companies: storage.companies.filter((item) => !companyIds.has(item.id)),
+    history: storage.history.filter((item) => !historyIds.has(item.id)),
+    learning:
+      storage.learning && ofDeletedCompany(storage.learning)
+        ? null
+        : storage.learning,
+    learnings: storage.learnings.filter((item) => !ofDeletedCompany(item)),
+  };
+}
+
+/**
+ * 消す行の ID。サーバーにある行だけを対象にし、届いた内容に残っている行は外す。
+ */
+function idsToDelete<T extends { id: string }>(
+  ids: string[] | undefined,
+  kept: T[],
+  existing: T[],
+): string[] {
+  const keptIds = new Set(kept.map((item) => item.id));
+  const existingIds = new Set(existing.map((item) => item.id));
+  return Array.from(new Set(ids ?? [])).filter(
+    (id) => existingIds.has(id) && !keptIds.has(id),
+  );
 }
 
 function assertNoBlankProfileOverwrite(

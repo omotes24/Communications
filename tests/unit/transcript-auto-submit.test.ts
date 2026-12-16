@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import {
   areSimilarTranscriptSubmitFingerprints,
+  buildHeardContext,
   createTranscriptSubmitFingerprint,
   createTranscriptSubmitKey,
   extractLikelyInterviewQuestion,
   findRecentTranscriptSubmitFingerprint,
+  heardContextMaxLength,
   isShortFollowUpQuestion,
   isSubmittableTranscript,
   looksCompleteInterviewQuestion,
@@ -18,6 +20,7 @@ import {
 } from "@/components/audio/transcript-auto-submit";
 import {
   formatTranscriptItemsForReading,
+  heardContextFor,
   mergeTranscriptItemsForReading,
 } from "@/components/audio/transcript-items";
 
@@ -58,9 +61,8 @@ describe("transcript auto submit helpers", () => {
     const fullQuestion = createTranscriptSubmitFingerprint(
       "学校ってさんの天才の志望動機を教えてください。",
     );
-    const coreQuestion = createTranscriptSubmitFingerprint(
-      "志望動機を教えてください。",
-    );
+    const coreQuestion =
+      createTranscriptSubmitFingerprint("志望動機を教えてください。");
     expect(
       areSimilarTranscriptSubmitFingerprints(fullQuestion, coreQuestion),
     ).toBe(true);
@@ -145,16 +147,12 @@ describe("transcript auto submit helpers", () => {
         "当社であなたの強みがどう生きるか教えてください",
       ),
     ).toBe(true);
-    expect(looksLikeInterviewQuestion("志望動機を教えてください。")).toBe(
-      true,
-    );
+    expect(looksLikeInterviewQuestion("志望動機を教えてください。")).toBe(true);
     expect(looksCompleteInterviewQuestion("脂肪動機を教えてください。")).toBe(
       true,
     );
     expect(
-      looksLikeInterviewQuestion(
-        "日本にある次の数を推定してみてください",
-      ),
+      looksLikeInterviewQuestion("日本にある次の数を推定してみてください"),
     ).toBe(true);
     expect(looksLikeInterviewQuestion("本日はよろしくお願いいたします。")).toBe(
       false,
@@ -272,7 +270,9 @@ describe("question endings beyond ですか", () => {
   const complete = (text: string) => looksCompleteInterviewQuestion(text);
 
   it("treats hedged and negative polite endings as complete questions", () => {
-    expect(complete("その経験の中で一番大変だったことは何ですかね。")).toBe(true);
+    expect(complete("その経験の中で一番大変だったことは何ですかね。")).toBe(
+      true,
+    );
     expect(complete("当社を志望された理由は何でしょうかね")).toBe(true);
     expect(complete("チームをまとめた経験はありますかね。")).toBe(true);
     expect(complete("もう少し詳しく聞かせてもらえませんか。")).toBe(true);
@@ -334,12 +334,16 @@ describe("question endings beyond ですか", () => {
 
   it("does not take a speaker searching for words as a question", () => {
     // 実機で、回答中の自分の言葉が質問として拾われた文。
-    expect(looksLikeInterviewQuestion("そうですね、趣味と言いますか、")).toBe(false);
+    expect(looksLikeInterviewQuestion("そうですね、趣味と言いますか、")).toBe(
+      false,
+    );
     expect(complete("そうですね、趣味と言いますか、")).toBe(false);
     expect(complete("強みといいますか")).toBe(false);
     expect(complete("やりがいというか。")).toBe(false);
     expect(complete("何て言うんですかね")).toBe(false);
-    expect(isSubmittableTranscript("そうですね、趣味と言いますか、")).toBe(true);
+    expect(isSubmittableTranscript("そうですね、趣味と言いますか、")).toBe(
+      true,
+    );
     // 続けて質問を言い切っていれば、質問として扱う。
     expect(
       complete("強みと言いますか、ご自身の得意なことを教えていただけますか。"),
@@ -349,9 +353,9 @@ describe("question endings beyond ですか", () => {
   });
 
   it("ignores backchannels and fillers after the question", () => {
-    expect(complete("その経験の中で一番大変だったことは何ですかね、はい。")).toBe(
-      true,
-    );
+    expect(
+      complete("その経験の中で一番大変だったことは何ですかね、はい。"),
+    ).toBe(true);
     expect(complete("志望動機を教えてください。うん。")).toBe(true);
     expect(looksLikeInterviewQuestion("そうなんですか。")).toBe(false);
     expect(looksLikeInterviewQuestion("ああ、そうですか。")).toBe(false);
@@ -389,8 +393,188 @@ describe("question endings beyond ですか", () => {
   });
 
   it("fixes the common 志望 mishearing before され", () => {
-    expect(normalizeTranscriptForSubmit("当社を死亡された理由は何でしょうか")).toBe(
-      "当社を志望された理由は何でしょうか",
-    );
+    expect(
+      normalizeTranscriptForSubmit("当社を死亡された理由は何でしょうか"),
+    ).toBe("当社を志望された理由は何でしょうか");
+  });
+
+  describe("the utterance sent along with a question", () => {
+    /** 発話から質問を切り出して、その質問に添える発話を作る。 */
+    const heardFor = (utterance: string) => {
+      const question = extractLikelyInterviewQuestion(utterance);
+      return { question, heard: buildHeardContext(utterance, question) };
+    };
+
+    it("gives the whole sentence when the question was cut out of the middle of it", () => {
+      // 実際の面接動画の文字起こし（句読点なし）。話題の「社会人と学生の違い」が質問から落ちる。
+      const utterance =
+        "はいありがとうございましたではですね〇〇さんは社会人と学生の違いってどういうところだと思いますか？";
+      const { question, heard } = heardFor(utterance);
+      expect(question).toBe("どういうところだと思いますか？");
+      expect(heard).toBe(utterance);
+    });
+
+    it("gives the sentence before, when the question leans on it", () => {
+      const { question, heard } = heardFor(
+        "ありがとうございます。では、当社に入社されたら、どういうお仕事・内容を希望されていますか。その理由と合わせて教えてください。",
+      );
+      expect(question).toBe("その理由と合わせて教えてください。");
+      expect(heard).toBe(
+        "では、当社に入社されたら、どういうお仕事・内容を希望されていますか。その理由と合わせて教えてください。",
+      );
+    });
+
+    it("keeps the condition that comes before the comma", () => {
+      // 1 文しか無い発話として届くと、質問は読点のあとから切り出される。
+      const utterance =
+        "うん、ありがとうございます。じゃあもし同じ経験がもう一回できるとしたら、どう行動を変えたいなって思いますか？";
+      const { question, heard } = heardFor(utterance);
+      expect(question).toBe("どう行動を変えたいなって思いますか？");
+      expect(heard).toBe(utterance);
+    });
+
+    it("gives nothing when only an acknowledgement comes before the question", () => {
+      expect(
+        heardFor("ありがとうございます。あなたの強みを教えてください。"),
+      ).toEqual({ question: "あなたの強みを教えてください。", heard: "" });
+      expect(
+        heardFor("へえ、そうなんですね。では、志望動機を教えてください。")
+          .heard,
+      ).toBe("");
+      expect(heardFor("あなたの強みを教えてください。").heard).toBe("");
+    });
+
+    it("leaves out what was said before the previous sentence", () => {
+      const { question, heard } = heardFor(
+        "学生時代に力を入れたことを教えてください。なるほど、塾講師をされていたんですね。その中で一番大変だったことは何ですか？",
+      );
+      expect(question).toBe("その中で一番大変だったことは何ですか？");
+      // 済んだ質問（学生時代に力を入れたこと）は入れない。
+      expect(heard).toBe(
+        "なるほど、塾講師をされていたんですね。その中で一番大変だったことは何ですか？",
+      );
+    });
+
+    it("limits the length, starting at a break, and always ends with the question", () => {
+      const preamble =
+        "当社は創業以来、お客様の資産をお預かりする仕事を続けてきました、".repeat(
+          12,
+        );
+      const question = "これからの時代に当社はどう変わるべきだと思いますか？";
+      const heard = buildHeardContext(`${preamble}${question}`, question);
+      expect(heard.length).toBeLessThanOrEqual(heardContextMaxLength);
+      expect(heard.endsWith(question)).toBe(true);
+      // 読点の次（文節の頭）から始まる。
+      expect(heard.startsWith("当社は創業以来")).toBe(true);
+    });
+
+    it("uses only the last utterance when utterances were joined for reading", () => {
+      // 句読点の無い 2 つの発話。読みやすくまとめると 1 つの文になり、前の質問が混ざる。
+      const first = {
+        id: "u1",
+        source: "remote" as const,
+        text: "学生時代に一番力を入れたことを教えていただけますか",
+        final: true,
+        createdAt: 1_000,
+      };
+      const second = {
+        id: "u2",
+        source: "remote" as const,
+        text: "はいありがとうございましたではですね〇〇さんは社会人と学生の違いってどういうところだと思いますか",
+        final: true,
+        createdAt: 21_000,
+      };
+      const [merged] = mergeTranscriptItemsForReading([first, second]);
+      expect(merged.id).toBe("u1:u2");
+      const question = "どういうところだと思いますか";
+      // まとめた文から作ると、前の質問（学生時代に…）まで入ってしまう。
+      expect(buildHeardContext(merged.text, question)).toContain("学生時代");
+      // 最後の発話だけから作る。
+      expect(heardContextFor(merged, [first, second], question)).toBe(
+        second.text,
+      );
+      // まとめていない項目は、そのまま使う。
+      expect(heardContextFor(second, [first, second], question)).toBe(
+        second.text,
+      );
+    });
+
+    it("adds earlier utterances only until the question fits", () => {
+      // 前の質問、聞き取りの切れ端、いまの質問（文字起こしの出だしが前の切れ端に入った）。
+      const items = [
+        {
+          id: "u1",
+          source: "remote" as const,
+          text: "他の業界や職種も受けていらっしゃるんですか？",
+          final: true,
+          createdAt: 1_000,
+        },
+        {
+          id: "u2",
+          source: "remote" as const,
+          text: "ます",
+          final: true,
+          createdAt: 3_000,
+        },
+        {
+          id: "u3",
+          source: "remote" as const,
+          text: "その中で選考が進んでいる会社は何社くらいあるんですかね。",
+          final: true,
+          createdAt: 18_000,
+        },
+      ];
+      const [merged] = mergeTranscriptItemsForReading(items);
+      expect(merged.id).toBe("u1:u2:u3");
+      // 質問は、切れ端の「ます」から始まっている（最後の発話には収まらない）。
+      const question =
+        "ますその中で選考が進んでいる会社は何社くらいあるんですかね。";
+      expect(merged.text.endsWith(question)).toBe(true);
+      // まとめた文から作ると、前の質問が「1 つ前の文」として入る。
+      expect(buildHeardContext(merged.text, question)).toContain("他の業界");
+      // 切れ端までで質問が収まるので、前の質問は足さない（添えるものは無い）。
+      expect(heardContextFor(merged, items, question)).toBe("");
+    });
+
+    it("joins the utterances a question spans, and falls back to the joined text", () => {
+      const first = {
+        id: "u1",
+        source: "remote" as const,
+        text: "では、学生時代に一番",
+        final: true,
+        createdAt: 1_000,
+      };
+      const second = {
+        id: "u2",
+        source: "remote" as const,
+        text: "力を入れたことは何ですか？",
+        final: true,
+        createdAt: 4_000,
+      };
+      const [merged] = mergeTranscriptItemsForReading([first, second]);
+      const question = extractLikelyInterviewQuestion(merged.text);
+      expect(question).toBe("学生時代に一番力を入れたことは何ですか？");
+      // 質問が最後の発話に収まっていない。2 つの発話をつないだ文から作る
+      // （質問の前は「では、」だけなので、添えるものは無い）。
+      expect(heardContextFor(merged, [first, second], question)).toBe("");
+      // まとめる前の項目が見つからないときも、まとめた文から作る。
+      expect(
+        heardContextFor(
+          { ...second, id: "x", text: `入社後の話です、${second.text}` },
+          [],
+          second.text,
+        ),
+      ).toBe(`入社後の話です、${second.text}`);
+    });
+
+    it("gives nothing when the question is not part of the text", () => {
+      expect(
+        buildHeardContext(
+          "学生時代に力を入れたことを教えてください。",
+          "志望動機を教えてください。",
+        ),
+      ).toBe("");
+      expect(buildHeardContext("", "志望動機を教えてください。")).toBe("");
+    });
   });
 });

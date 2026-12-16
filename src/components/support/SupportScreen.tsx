@@ -140,6 +140,7 @@ export function SupportScreen({
   const [latestTranscript, setLatestTranscript] = useState<{
     id: string;
     text: string;
+    heardContext?: string;
     createdAt: string;
   } | null>(null);
   const [transcriptItems, setTranscriptItems] = useState<TranscriptItem[]>([]);
@@ -166,10 +167,11 @@ export function SupportScreen({
     };
   }, []);
 
-  function confirmQuestion(text: string) {
+  function confirmQuestion(text: string, heardContext?: string) {
     setLatestTranscript({
       id: crypto.randomUUID(),
       text,
+      heardContext,
       createdAt: new Date().toISOString(),
     });
   }
@@ -216,6 +218,7 @@ export function SupportScreen({
         <AnswerWorkbench
           mode="support"
           initialQuestion={latestTranscript?.text ?? ""}
+          initialHeardContext={latestTranscript?.heardContext}
           autoSource={latestTranscript ? "remote-audio" : "manual"}
           autoGenerate={Boolean(latestTranscript)}
           autoRunId={latestTranscript?.id}
@@ -238,10 +241,7 @@ export function SupportScreen({
           tone={tone}
           compact={compact}
         />
-        <div
-          aria-hidden="true"
-          className={compact ? "h-[30vh]" : "h-[22vh]"}
-        />
+        <div aria-hidden="true" className={compact ? "h-[30vh]" : "h-[22vh]"} />
       </div>
     </section>
   );

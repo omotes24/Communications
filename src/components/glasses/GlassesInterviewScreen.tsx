@@ -9,7 +9,10 @@ import {
   type TranscriptItem,
 } from "@/components/audio/use-realtime-transcription";
 import { HudPreview } from "@/components/glasses/HudPreview";
-import { useGlassesInterview } from "@/components/glasses/use-glasses-interview";
+import {
+  glassesTurnQuestion,
+  useGlassesInterview,
+} from "@/components/glasses/use-glasses-interview";
 import {
   useGlassesTranscription,
   type GlassesTranscriptItem,
@@ -333,16 +336,29 @@ export function GlassesInterviewScreen({
   const interview = useGlassesInterview({
     items: remoteItems,
     autoSubmit: session === "live",
+    // 原稿表示は出てきた本文をそのまま読むので、本文を要点より先に書かせる。
+    answerFirst: view === "script",
   });
   const latestTurn = interview.latestTurn;
   const latestTurnId = latestTurn?.id ?? null;
+
+  // PC などで変えたスロットを、いま読み直す。開いている間は自動でも読み直しているので、
+  // すぐ反映したいときのためのボタン（ページは読み込み直さない）。
+  const [refreshingStorage, setRefreshingStorage] = useState(false);
+  const refreshInterviewStorage = interview.refreshStorage;
+  const refreshStorage = useCallback(() => {
+    setRefreshingStorage(true);
+    void refreshInterviewStorage()
+      .catch(() => undefined)
+      .finally(() => setRefreshingStorage(false));
+  }, [refreshInterviewStorage]);
 
   const hudTurn = useMemo<HudTurn | null>(() => {
     if (!latestTurn) {
       return null;
     }
     return {
-      question: latestTurn.classifiedQuestion ?? latestTurn.question,
+      question: glassesTurnQuestion(latestTurn),
       talkingPoints: latestTurn.draft.talkingPoints ?? [],
       answer: latestTurn.draft.answer ?? "",
       loading: latestTurn.loading,
@@ -807,7 +823,7 @@ export function GlassesInterviewScreen({
   const startAudio = useCallback(async () => {
     const hud = hudRef.current;
     if (!hud) {
-      // グラスなし。この端末のマイクを、ブラウザの文字起こし（一定間隔の確定）で聞く。
+      // グラスなし。この端末のマイクを、ブラウザの文字起こし（話の切れ目で確定）で聞く。
       const stream = await requestMicrophone();
       browserMicRef.current = stream;
       voiceRef.current = null;
@@ -818,7 +834,7 @@ export function GlassesInterviewScreen({
       setTransport("webrtc");
       await startTranscription(stream, "remote", {
         transcriptionDelay,
-        commitMode: "interval",
+        commitMode: "utterance",
       });
       diagnosticsRef.current?.log("start", {
         host: "browser",
@@ -1071,6 +1087,7 @@ export function GlassesInterviewScreen({
           source: turn.source,
           question: turn.question,
           classifiedQuestion: turn.classifiedQuestion,
+          heardContext: turn.heardContext,
           sinceDetectedMs: Date.now() - turn.createdAt,
         });
       }
@@ -1465,8 +1482,9 @@ export function GlassesInterviewScreen({
           <div className="mt-3 grid gap-3 text-xs font-medium text-[#424245]">
             {!interview.storageConnected ? (
               <p className="rounded-xl bg-amber-50 p-3 font-semibold leading-5 text-amber-900">
-                保存先（Supabase）に接続できず、スロットを読み込めていません。サーバーの
-                SUPABASE_SERVICE_ROLE_KEY を確認してください。
+                保存先に接続できず、スロットを読み込めていません。電波とログインの状態を
+                確認してください。つながると自動で読み込みます（手元のサーバーで動かして
+                いるときは、SUPABASE_SERVICE_ROLE_KEY も確認してください）。
               </p>
             ) : null}
             <fieldset className="grid gap-1.5">
@@ -1610,10 +1628,11 @@ export function GlassesInterviewScreen({
               {session === "idle" ? (
                 <button
                   type="button"
-                  className="ml-1 text-[var(--accent-text)] underline"
-                  onClick={() => window.location.reload()}
+                  className="ml-1 text-[var(--accent-text)] underline disabled:opacity-60"
+                  disabled={refreshingStorage}
+                  onClick={refreshStorage}
                 >
-                  最新を読み込む
+                  {refreshingStorage ? "読み込み中…" : "最新を読み込む"}
                 </button>
               ) : null}
             </p>
@@ -1867,7 +1886,7 @@ export function GlassesInterviewScreen({
         .map((turn) => (
           <article key={turn.id} className={cardClassName}>
             <h2 className="text-sm font-semibold leading-6 text-[#1d1d1f]">
-              Q. {turn.classifiedQuestion ?? turn.question}
+              Q. {glassesTurnQuestion(turn)}
             </h2>
             {turn.draft.talkingPoints?.length ? (
               <ol className="mt-2 list-decimal pl-5 text-xs font-medium leading-5 text-[#424245]">

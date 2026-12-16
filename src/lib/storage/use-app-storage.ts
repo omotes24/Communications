@@ -27,6 +27,7 @@ import {
   upsertCompany,
   upsertProfile,
 } from "@/lib/storage/browser-store";
+import { STORAGE_REVISION_HEADER } from "@/lib/storage/revision";
 import type { GroupDiscussionSessionRecord } from "@/lib/schemas/groupDiscussion";
 import type {
   AppStorage,
@@ -44,7 +45,13 @@ import type {
  *
  * 保存するときは、サーバーの最新の内容を読み直してから、その上に変更をかけ直して送る。
  * ほかの端末（スマホのグラスの画面など）で変えた内容を、古いコピーで上書きしないため。
- * 画面に戻ったときと、開いている間は一定の間隔で、サーバーの内容を読み直す。
+ * 続けて加えた変更は、1 回の保存にまとめる。
+ *
+ * サーバーは、届いた内容に無いスロットや履歴を消さない（古い画面からの保存で、ほかの
+ * 端末で足したものを消さないため）。削除は、消す行を名指しして伝える。
+ *
+ * 画面に戻ったときと、開いている間は一定の間隔で、サーバーの内容を読み直す。内容の印
+ * （保存のたびに変わる）が前と同じなら、サーバーは全体を返さない。
  */
 
 type StoreState = {
@@ -55,6 +62,15 @@ type StoreState = {
 
 type StorageUpdate = (current: AppStorage) => AppStorage;
 
+/** サーバーから消す行（利用者が削除したスロットと履歴）。 */
+type StorageDeletions = {
+  profileIds?: string[];
+  companyIds?: string[];
+  historyIds?: string[];
+};
+
+type StorageChange = { update: StorageUpdate; deleted?: StorageDeletions };
+
 const ACTIVE_COMPANY_SESSION_KEY =
   "jp-interview-assistant:active-company-id:v1";
 /**
@@ -62,10 +78,18 @@ const ACTIVE_COMPANY_SESSION_KEY =
  * サーバーの内容（ほかの端末で選んだ会社）に従う。
  */
 const preferredCompanyTtlMs = 60_000;
-/** 開いている画面が、ほかの画面や端末での変更を読み直す間隔。 */
-const refreshIntervalMs = 15_000;
+/**
+ * 開いている画面が、ほかの画面や端末での変更を読み直す間隔。変わっていないときは
+ * 印を確かめるだけで済むので、短めにしている。
+ */
+const refreshIntervalMs = 10_000;
 /** 部品を表示したときに読み直すのは、前に読み直してからこの時間がたっているときだけ。 */
 const minRefreshGapMs = 2_000;
+/**
+ * 送れなかった変更を送り直す回数の上限（読み直しのたびに 1 回。開いたままなら約 10 分）。
+ * 超えたら変更をあきらめて、サーバーの内容に画面を合わせる。
+ */
+const maxFailedSaveRounds = 60;
 
 const initialState: StoreState = {
   storage: defaultStorage,
@@ -80,11 +104,17 @@ const listeners = new Set<() => void>();
 let loadStarted = false;
 let initialLoadCompleted = false;
 /** 最初の読み込みが終わる前に加えた変更。読み込んだ内容の上にかけ直して保存する。 */
-let pendingUpdates: StorageUpdate[] = [];
+let pendingUpdates: StorageChange[] = [];
+/** まだ保存を始めていない変更。次の保存でまとめて送る。 */
+let unsavedChanges: StorageChange[] = [];
 /** 変更のたびに増やす。読み直している間に変更があったら、読み直した内容は使わない。 */
 let localVersion = 0;
 let saveChain: Promise<void> = Promise.resolve();
 let savesInFlight = 0;
+/** サーバーから最後に読んだ内容の印。分からないとき（自分が保存した直後など）は null。 */
+let knownRevision: string | null = null;
+/** 続けて送れなかった回数。送れたら 0 に戻す。 */
+let failedSaveRounds = 0;
 let refreshInFlight: Promise<void> | null = null;
 let lastRefreshAt = 0;
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
@@ -151,34 +181,99 @@ function preferSessionActiveCompany(storage: AppStorage): AppStorage {
   return storage;
 }
 
-type CloudLoad = { ok: true; storage: AppStorage } | { ok: false };
+type CloudLoad =
+  | { ok: true; unchanged: false; storage: AppStorage; revision: string | null }
+  | { ok: true; unchanged: true }
+  | { ok: false };
 
-async function fetchCloudStorage(): Promise<CloudLoad> {
+/**
+ * サーバーの内容を読む。ifChangedFrom に持っている内容の印を渡すと、変わっていない
+ * ときは全体を受け取らない。
+ */
+async function fetchCloudStorage(
+  ifChangedFrom: string | null = null,
+): Promise<CloudLoad> {
   try {
     const response = await fetch("/api/storage", {
-      headers: { Accept: "application/json" },
+      headers: {
+        Accept: "application/json",
+        ...(ifChangedFrom ? { [STORAGE_REVISION_HEADER]: ifChangedFrom } : {}),
+      },
     });
     if (!response.ok) {
       return { ok: false };
     }
-    const data = (await response.json()) as { storage: AppStorage };
-    return { ok: true, storage: data.storage };
+    const data = (await response.json()) as {
+      storage?: AppStorage;
+      revision?: string | null;
+      unchanged?: boolean;
+    };
+    if (data.unchanged === true && ifChangedFrom) {
+      return { ok: true, unchanged: true };
+    }
+    if (!data.storage) {
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      unchanged: false,
+      storage: data.storage,
+      revision: typeof data.revision === "string" ? data.revision : null,
+    };
   } catch {
     return { ok: false };
   }
 }
 
-async function putCloudStorage(body: unknown): Promise<boolean> {
+/**
+ * saved: 保存できた。rejected: サーバーが内容を受け付けなかった（送り直しても同じ）。
+ * failed: 通信の失敗やサーバーの一時的なエラー（あとで送り直せば通る見込みがある）。
+ */
+type SaveResult = "saved" | "rejected" | "failed";
+
+async function putCloudStorage(body: unknown): Promise<SaveResult> {
   try {
     const response = await fetch("/api/storage", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    return response.ok;
+    if (response.ok) {
+      return "saved";
+    }
+    return response.status === 408 ||
+      response.status === 429 ||
+      response.status >= 500
+      ? "failed"
+      : "rejected";
   } catch {
-    return false;
+    return "failed";
   }
+}
+
+function applyChanges(base: AppStorage, changes: StorageChange[]): AppStorage {
+  return changes.reduce((current, change) => change.update(current), base);
+}
+
+/** 変更に付いていた「消す行」をまとめる。無ければ null。 */
+function mergeDeletions(changes: StorageChange[]): StorageDeletions | null {
+  const merged = {
+    profileIds: changes.flatMap((change) => change.deleted?.profileIds ?? []),
+    companyIds: changes.flatMap((change) => change.deleted?.companyIds ?? []),
+    historyIds: changes.flatMap((change) => change.deleted?.historyIds ?? []),
+  };
+  return merged.profileIds.length +
+    merged.companyIds.length +
+    merged.historyIds.length >
+    0
+    ? merged
+    : null;
+}
+
+/** 保存で送る本文。消す行があるときだけ、それを添える。 */
+function toSaveBody(storage: AppStorage, changes: StorageChange[]): unknown {
+  const deleted = mergeDeletions(changes);
+  return deleted ? { storage, deleted } : storage;
 }
 
 /** 中身が同じなら前のものを使う（変わっていないスロットで、部品を描き直させない）。 */
@@ -226,31 +321,62 @@ function enqueueSave(task: (currentGeneration: number) => Promise<void>): void {
 }
 
 /**
- * 変更を、サーバーの最新の内容にかけ直して保存する。失敗したら 1 回だけやり直す。
- * 保存が終わったときにこの画面でほかの変更がなければ、保存した内容を画面にも使う。
+ * たまっている変更を、サーバーの最新の内容にかけ直して保存する。保存が終わったときに
+ * この画面でほかの変更がなければ、保存した内容を画面にも使う。
+ *
+ * 通信の失敗などで送れなかった変更は捨てずに残し、次の保存か読み直しのときに送り直す
+ * （電波が切れている間の操作を、つながったあとで失わないため）。サーバーが受け付けなかった
+ * 変更は残さず、サーバーの内容を読み直して画面を合わせる。
  */
-function queueCloudSave(update: StorageUpdate, version: number): void {
+function flushUnsavedChanges(): void {
   enqueueSave(async (currentGeneration) => {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    // 前の保存を待っている間に加わった変更も、まとめて送る（先に送られていれば何もしない）。
+    const changes = unsavedChanges;
+    unsavedChanges = [];
+    if (changes.length === 0) {
+      return;
+    }
+    const version = localVersion;
+    let result: SaveResult = "failed";
+    let saved: AppStorage | null = null;
+    for (let attempt = 0; attempt < 2 && result === "failed"; attempt += 1) {
       const latest = await fetchCloudStorage();
       if (currentGeneration !== generation) {
         return;
       }
       // 読めなかったときは、この画面の内容をそのまま送る（以前と同じ）。
-      const next = latest.ok
-        ? update(preferSessionActiveCompany(latest.storage))
-        : state.storage;
-      if (await putCloudStorage(next)) {
-        if (currentGeneration === generation && localVersion === version) {
-          applyServerStorage(next);
-        }
-        return;
-      }
+      const next =
+        latest.ok && !latest.unchanged
+          ? applyChanges(preferSessionActiveCompany(latest.storage), changes)
+          : state.storage;
+      result = await putCloudStorage(toSaveBody(next, changes));
       if (currentGeneration !== generation) {
         return;
       }
+      saved = result === "saved" ? next : null;
+    }
+    // 保存できたときも受け付けられなかったときも、サーバーの内容は読み直して確かめる。
+    knownRevision = null;
+    if (result === "failed") {
+      failedSaveRounds += 1;
+      if (failedSaveRounds < maxFailedSaveRounds) {
+        unsavedChanges = [...changes, ...unsavedChanges];
+        return;
+      }
+    }
+    failedSaveRounds = 0;
+    if (saved && localVersion === version) {
+      applyServerStorage(saved);
+    }
+    if (result !== "saved") {
+      void refreshFromCloud();
     }
   });
+}
+
+function queueCloudSave(change: StorageChange): void {
+  unsavedChanges.push(change);
+  flushUnsavedChanges();
 }
 
 async function loadInitialStorage(): Promise<void> {
@@ -261,16 +387,25 @@ async function loadInitialStorage(): Promise<void> {
   }
   const updates = pendingUpdates;
   pendingUpdates = [];
-  if (loaded.ok) {
+  if (loaded.ok && !loaded.unchanged) {
     const base = preferSessionActiveCompany(loaded.storage);
     if (updates.length > 0) {
       // 読み込みの前に加えた変更は、読み込んだ内容の上にかけ直して保存する。
-      const next = updates.reduce((current, update) => update(current), base);
+      const next = applyChanges(base, updates);
       setState({ storage: next, cloudSyncEnabled: true });
-      enqueueSave(async () => {
-        await putCloudStorage(next);
+      // 読み込んだばかりの内容にかけ直してあるので、読み直さずにそのまま送る。
+      // 送れなかったら、あとで送り直す変更として残す。
+      enqueueSave(async (saveGeneration) => {
+        const result = await putCloudStorage(toSaveBody(next, updates));
+        if (saveGeneration !== generation) {
+          return;
+        }
+        if (result === "failed") {
+          unsavedChanges = [...updates, ...unsavedChanges];
+        }
       });
     } else {
+      knownRevision = loaded.revision;
       setState({ storage: base, cloudSyncEnabled: true });
     }
   } else {
@@ -286,7 +421,7 @@ async function loadInitialStorage(): Promise<void> {
 
 /** サーバーの内容を読み直す（ほかの画面や端末での変更を取り込む）。 */
 function refreshFromCloud(): Promise<void> {
-  if (!initialLoadCompleted || !state.cloudSyncEnabled) {
+  if (!initialLoadCompleted) {
     return Promise.resolve();
   }
   if (refreshInFlight) {
@@ -294,18 +429,49 @@ function refreshFromCloud(): Promise<void> {
   }
   const currentGeneration = generation;
   const run = async () => {
+    if (!state.cloudSyncEnabled) {
+      // 最初の読み込みに失敗したまま（電波が悪いときに開いたなど）。この画面でまだ何も
+      // 変えていなければ、読み込みをやり直す。
+      if (localVersion !== 0) {
+        return;
+      }
+      const loaded = await fetchCloudStorage();
+      if (
+        currentGeneration !== generation ||
+        !loaded.ok ||
+        loaded.unchanged ||
+        localVersion !== 0
+      ) {
+        return;
+      }
+      knownRevision = loaded.revision;
+      setState({
+        storage: preferSessionActiveCompany(loaded.storage),
+        cloudSyncEnabled: true,
+      });
+      return;
+    }
+    if (unsavedChanges.length > 0) {
+      // 送れずに残っている変更がある。サーバーの内容で戻す前に、送り直す。
+      flushUnsavedChanges();
+    }
     // 送っている途中の保存があれば、それが届いてから読む（古い内容で戻さない）。
     await saveChain;
+    if (unsavedChanges.length > 0) {
+      return;
+    }
     const version = localVersion;
-    const loaded = await fetchCloudStorage();
+    const loaded = await fetchCloudStorage(knownRevision);
     if (
       currentGeneration !== generation ||
       !loaded.ok ||
+      loaded.unchanged ||
       localVersion !== version ||
       savesInFlight > 0
     ) {
       return;
     }
+    knownRevision = loaded.revision;
     applyServerStorage(loaded.storage);
   };
   const promise = run().finally(() => {
@@ -391,17 +557,17 @@ function getServerSnapshot(): StoreState {
   return initialState;
 }
 
-function commit(update: StorageUpdate): void {
+function commit(update: StorageUpdate, deleted?: StorageDeletions): void {
   const previous = state.storage;
   const next = update(previous);
+  const change: StorageChange = { update, deleted };
   localVersion += 1;
-  const version = localVersion;
   if (next.activeCompanyId !== previous.activeCompanyId) {
     writePreferredActiveCompanyId(next.activeCompanyId);
   }
   setState({ storage: next });
   if (!initialLoadCompleted) {
-    pendingUpdates.push(update);
+    pendingUpdates.push(change);
     saveAppStorage(next);
     return;
   }
@@ -409,7 +575,7 @@ function commit(update: StorageUpdate): void {
     saveAppStorage(next);
     return;
   }
-  queueCloudSave(update, version);
+  queueCloudSave(change);
 }
 
 const actions = {
@@ -417,30 +583,33 @@ const actions = {
     commit((current) => upsertProfile(current, profile));
   },
   deleteProfile(id: string) {
-    commit((current) => {
-      const profiles = current.profiles.filter((item) => item.id !== id);
-      const selectedProfileIds = current.selectedProfileIds.filter(
-        (item) => item !== id,
-      );
-      const activeProfileId =
-        selectedProfileIds[0] ??
-        (current.activeProfileId &&
-        profiles.some((item) => item.id === current.activeProfileId)
-          ? current.activeProfileId
-          : profiles[0]?.id) ??
-        null;
-      return {
-        ...current,
-        profiles,
-        selectedProfileIds:
-          selectedProfileIds.length > 0
-            ? selectedProfileIds
-            : activeProfileId
-              ? [activeProfileId]
-              : [],
-        activeProfileId,
-      };
-    });
+    commit(
+      (current) => {
+        const profiles = current.profiles.filter((item) => item.id !== id);
+        const selectedProfileIds = current.selectedProfileIds.filter(
+          (item) => item !== id,
+        );
+        const activeProfileId =
+          selectedProfileIds[0] ??
+          (current.activeProfileId &&
+          profiles.some((item) => item.id === current.activeProfileId)
+            ? current.activeProfileId
+            : profiles[0]?.id) ??
+          null;
+        return {
+          ...current,
+          profiles,
+          selectedProfileIds:
+            selectedProfileIds.length > 0
+              ? selectedProfileIds
+              : activeProfileId
+                ? [activeProfileId]
+                : [],
+          activeProfileId,
+        };
+      },
+      { profileIds: [id] },
+    );
   },
   setActiveProfile(id: string | null) {
     commit((current) => setActiveProfile(current, id));
@@ -464,18 +633,21 @@ const actions = {
     commit((current) => toggleSelectedCompany(current, id));
   },
   deleteCompany(id: string) {
-    commit((current) => ({
-      ...current,
-      companies: current.companies.filter((item) => item.id !== id),
-      selectedCompanyIds: current.selectedCompanyIds.filter(
-        (item) => item !== id,
-      ),
-      activeCompanyId:
-        current.activeCompanyId === id
-          ? (current.companies.find((item) => item.id !== id)?.id ?? null)
-          : current.activeCompanyId,
-      ...removeCompanyLearnings(current, id),
-    }));
+    commit(
+      (current) => ({
+        ...current,
+        companies: current.companies.filter((item) => item.id !== id),
+        selectedCompanyIds: current.selectedCompanyIds.filter(
+          (item) => item !== id,
+        ),
+        activeCompanyId:
+          current.activeCompanyId === id
+            ? (current.companies.find((item) => item.id !== id)?.id ?? null)
+            : current.activeCompanyId,
+        ...removeCompanyLearnings(current, id),
+      }),
+      { companyIds: [id] },
+    );
   },
   saveSession(record: SessionRecord) {
     commit((current) => addSessionRecord(current, record));
@@ -497,10 +669,13 @@ const actions = {
     commit((current) => clearLearning(current, companyId, language));
   },
   deleteSession(id: string) {
-    commit((current) => ({
-      ...current,
-      history: current.history.filter((item) => item.id !== id),
-    }));
+    commit(
+      (current) => ({
+        ...current,
+        history: current.history.filter((item) => item.id !== id),
+      }),
+      { historyIds: [id] },
+    );
   },
   setSaveHistoryByDefault(saveHistoryByDefault: boolean) {
     commit((current) => ({
@@ -508,12 +683,18 @@ const actions = {
       privacy: { ...current.privacy, saveHistoryByDefault },
     }));
   },
+  /** サーバーの内容をいま読み直す（ほかの端末での変更をすぐ取り込みたいとき）。 */
+  refresh(): Promise<void> {
+    return refreshFromCloud();
+  },
   clearAll() {
     clearAppStorage();
     writePreferredActiveCompanyId(null);
     window.localStorage.setItem(LOCAL_STORAGE_IMPORT_STATUS_KEY, "declined");
     localVersion += 1;
     pendingUpdates = [];
+    unsavedChanges = [];
+    knownRevision = null;
     setState({ storage: defaultStorage });
     if (state.cloudSyncEnabled) {
       enqueueSave(async () => {
@@ -534,6 +715,9 @@ export function resetAppStorageStoreForTests(): void {
   loadStarted = false;
   initialLoadCompleted = false;
   pendingUpdates = [];
+  unsavedChanges = [];
+  knownRevision = null;
+  failedSaveRounds = 0;
   localVersion = 0;
   saveChain = Promise.resolve();
   savesInFlight = 0;

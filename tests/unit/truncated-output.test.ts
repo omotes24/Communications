@@ -1,10 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { z } from "zod";
 
 import { POST as learnInterviewContext } from "@/app/api/learn-interview-context/route";
 import { POST as researchCompany } from "@/app/api/research-company/route";
-import { generateMercuryStructured } from "@/lib/ai/mercury";
-import { getServerEnv } from "@/lib/openai/env";
 import { toPublicError } from "@/lib/privacy/logging";
 import { resetTestTokenState } from "@/lib/tokens/service";
 import {
@@ -69,7 +66,6 @@ describe("AI output cut off at the token limit", () => {
       AI_MOCK_MODE: "false",
       AI_PROVIDER: "openai",
       OPENAI_API_KEY: "test-openai-key",
-      MERCURY_API_KEY: "test-mercury-key",
       TEST_AUTH_USER_ID: testUserId,
       TOKEN_TEST_MODE: "true",
     };
@@ -198,77 +194,6 @@ describe("AI output cut off at the token limit", () => {
       "面接前学習メモの解析に失敗しました",
     );
     expect(responsesCreate).toHaveBeenCalledTimes(2);
-  });
-
-  it("asks Mercury again with twice the limit when the output is cut off", async () => {
-    process.env.AI_TEXT_PROVIDER = "mercury";
-    const schema = z.object({ brief: z.string() });
-    chatCreate
-      .mockResolvedValueOnce({
-        choices: [
-          { finish_reason: "length", message: { content: '{"brief":"途中' } },
-        ],
-        usage: { prompt_tokens: 10, completion_tokens: 100 },
-      })
-      .mockResolvedValueOnce({
-        choices: [
-          { finish_reason: "stop", message: { content: '{"brief":"全文"}' } },
-        ],
-        usage: { prompt_tokens: 10, completion_tokens: 120 },
-      });
-
-    const result = await generateMercuryStructured({
-      env: getServerEnv(),
-      model: "mercury-3",
-      input: "入力",
-      schema,
-      name: "memo",
-      maxOutputTokens: 100,
-    });
-
-    expect(result.output_parsed).toEqual({ brief: "全文" });
-    expect(chatCreate).toHaveBeenCalledTimes(2);
-    expect(chatCreate.mock.calls[0][0].max_completion_tokens).toBe(100);
-    expect(chatCreate.mock.calls[0][0].reasoning_effort).toBe("medium");
-    expect(chatCreate.mock.calls[1][0].max_completion_tokens).toBe(200);
-    // 推論で上限を使い切らないよう、やり直しは速度優先の設定にする。
-    expect(chatCreate.mock.calls[1][0].reasoning_effort).toBe("instant");
-    // 切れた出力は見せ直さず、最初から出し直す。
-    expect(chatCreate.mock.calls[1][0].messages).toHaveLength(2);
-  });
-
-  it("shows Mercury the mismatched output when the schema is not followed", async () => {
-    process.env.AI_TEXT_PROVIDER = "mercury";
-    const schema = z.object({ brief: z.string() });
-    chatCreate
-      .mockResolvedValueOnce({
-        choices: [
-          {
-            finish_reason: "stop",
-            message: { content: '{"memo":"別のキー"}' },
-          },
-        ],
-        usage: { prompt_tokens: 10, completion_tokens: 20 },
-      })
-      .mockResolvedValueOnce({
-        choices: [
-          { finish_reason: "stop", message: { content: '{"brief":"直した"}' } },
-        ],
-        usage: { prompt_tokens: 30, completion_tokens: 20 },
-      });
-
-    const result = await generateMercuryStructured({
-      env: getServerEnv(),
-      model: "mercury-3",
-      input: "入力",
-      schema,
-      name: "memo",
-      maxOutputTokens: 100,
-    });
-
-    expect(result.output_parsed).toEqual({ brief: "直した" });
-    expect(chatCreate.mock.calls[1][0].max_completion_tokens).toBe(100);
-    expect(chatCreate.mock.calls[1][0].messages).toHaveLength(4);
   });
 
   it("never shows the parser's own message to the user", () => {

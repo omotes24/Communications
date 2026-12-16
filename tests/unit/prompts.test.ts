@@ -72,6 +72,33 @@ describe("prompts", () => {
     expect(input).toContain("最も意思決定が難しかった場面");
   });
 
+  it("adds the interviewer's utterance when the question was cut out of it", () => {
+    const request = {
+      question: "どういうところだと思いますか？",
+      category: "other" as const,
+      profile: null,
+      company: null,
+      learningBrief: "",
+      conversationContext: [],
+      answerLanguage: "ja" as const,
+    };
+    const heardContext =
+      "ではですね、〇〇さんは社会人と学生の違いってどういうところだと思いますか？";
+    const input = buildAnswerInput({ ...request, heardContext });
+    // 質問のすぐ下に、質問を含む発話が入る。
+    expect(input).toContain(
+      `質問: ${request.question}\n面接官の発話: ${heardContext}\n分類: other`,
+    );
+    // 発話が無いときは、行ごと出さない。
+    expect(buildAnswerInput(request)).not.toContain("面接官の発話");
+    expect(buildAnswerInput({ ...request, heardContext: "  " })).not.toContain(
+      "面接官の発話",
+    );
+    // 発話から補って答えるように、指示に書いてある。
+    expect(buildAnswerInstructions()).toContain("面接官の発話");
+    expect(buildAnswerInstructions("en")).toContain("面接官の発話");
+  });
+
   it("includes answer model mode and self slot notes", () => {
     const input = buildAnswerInput({
       question: "日本のカフェ市場規模を推定してください。",

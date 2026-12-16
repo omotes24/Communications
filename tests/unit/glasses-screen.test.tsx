@@ -173,6 +173,42 @@ describe("glasses interview screen", { retry: 2 }, () => {
     ).toBeInTheDocument();
   });
 
+  it("reads the slots again on request, without reloading the page", async () => {
+    let cloud = buildStorage();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input) === "/api/storage" && init?.method !== "PUT") {
+        return jsonResponse({ storage: cloud });
+      }
+      return jsonResponse({ ok: true });
+    });
+    render(<GlassesInterviewScreen />);
+    await screen.findByRole("radio", { name: /三井住友信託銀行/ });
+    expect(screen.queryByRole("radio", { name: /VRAIN Solution/ })).toBeNull();
+
+    // PC で会社スロットを足した。
+    cloud = {
+      ...cloud,
+      companies: [
+        ...cloud.companies,
+        {
+          ...createEmptyCompanyProfile(),
+          id: "company-c",
+          companyName: "VRAIN Solution",
+        },
+      ],
+    };
+    fireEvent.click(screen.getByRole("button", { name: "最新を読み込む" }));
+    expect(
+      await screen.findByRole("radio", { name: /VRAIN Solution/ }),
+    ).toBeInTheDocument();
+    // 読み込みが終わると、ボタンは元に戻る。
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "最新を読み込む" }),
+      ).toBeEnabled(),
+    );
+  });
+
   it("shows the answer as a script and pages it with one overlapping line", async () => {
     render(<GlassesInterviewScreen />);
     await screen.findByRole("checkbox", { name: "信託銀行向け" });

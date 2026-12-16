@@ -27,10 +27,7 @@ const questionEndingSource =
   "(?:(?:です|ます|でした|ました|ません|ませんでした|でしょう|だろう)か|かしら)";
 const questionEndingTailSource = "(?:ね|ねえ|ねぇ|な|なあ|なぁ)?";
 const sentenceEndSource = "[。.!！?？\\s]*$";
-const directQuestionPatterns = [
-  /[?？]/,
-  new RegExp(questionEndingSource),
-];
+const directQuestionPatterns = [/[?？]/, new RegExp(questionEndingSource)];
 const completeQuestionEndPatterns = [
   /[?？]\s*$/,
   new RegExp(
@@ -404,6 +401,63 @@ export function extractLikelyInterviewQuestion(text: string): string {
   return looksLikeInterviewQuestion(normalized)
     ? trimLongQuestionCandidate(normalized)
     : "";
+}
+
+/** 回答案の生成に添える「面接官の発話」の長さの上限。 */
+export const heardContextMaxLength = 240;
+// 発話のうち、質問の前にこれだけの中身（相づちやつなぎを除く）があるときだけ添える。
+const minimumHeardContextAddition = 4;
+const heardContextFillerPattern =
+  /(?:よろしくお願いいたします|よろしくお願いします|お願いいたします|お願いします|ありがとうございました|ありがとうございます|承知しました|そうなんですね|そうですね|なるほどですね|なるほど|それでは|ちなみに|じゃあ|いいよ|よいです|えーと|えっと|はい|うん|ええ|えー|へえ|へぇ|へー|あの|では|次に|続いて|まず|最初に|最後に|[、,。.!！?？\s])+/g;
+
+/**
+ * 回答案を作るときに添える、質問を含む面接官の発話。
+ *
+ * 質問は、発話の途中から切り出すことがある（「〇〇さんは社会人と学生の違いって
+ * どういうところだと思いますか」から「どういうところだと思いますか」だけ、など）。
+ * 切り出した文だけでは、何について聞かれているかが分からない。質問が入っている文と
+ * その 1 つ前の文を、質問で終わる形で返す（それより前は、済んだ別の話題のことが多い）。
+ * 長いときは後ろから heardContextMaxLength 字に限り、文の切れ目（なければ読点）から
+ * 始める。質問の前に中身が無いとき（相づちやつなぎだけのとき）は、添えるものが無いので
+ * 空文字を返す。
+ */
+export function buildHeardContext(text: string, question: string): string {
+  const normalized = normalizeTranscriptForSubmit(text);
+  const normalizedQuestion = normalizeTranscriptForSubmit(question);
+  if (!normalized || !normalizedQuestion) {
+    return "";
+  }
+  const questionStart = normalized.lastIndexOf(normalizedQuestion);
+  if (questionStart < 0) {
+    return "";
+  }
+  const end = questionStart + normalizedQuestion.length;
+  const lead = normalized.slice(0, questionStart);
+  const sentenceEnds = [...lead.matchAll(/[。！？?？]+/g)].map(
+    (match) => match.index + match[0].length,
+  );
+  // 質問が入っている文と、その 1 つ前の文から始める。
+  let start = sentenceEnds.at(-2) ?? 0;
+  if (end - start > heardContextMaxLength) {
+    start = end - heardContextMaxLength;
+    const cut = normalized.slice(start, questionStart);
+    const sentenceBreak = cut.search(/[。！？?？]/);
+    const clauseBreak = cut.search(/[、,]/);
+    if (sentenceBreak >= 0) {
+      start += sentenceBreak + 1;
+    } else if (clauseBreak >= 0) {
+      start += clauseBreak + 1;
+    }
+  }
+  start = Math.min(start, questionStart);
+  const added = normalized.slice(start, questionStart);
+  if (
+    added.replace(heardContextFillerPattern, "").length <
+    minimumHeardContextAddition
+  ) {
+    return "";
+  }
+  return normalized.slice(start, end).trim();
 }
 
 export function createTranscriptSubmitKey(id: string, text: string): string {

@@ -15,7 +15,7 @@ import { isUnlimitedUsage } from "@/lib/tokens/usage-mode";
 const insufficientBalanceMessage =
   "トークン残高が不足しています。現在の残高をご確認ください。";
 
-type TokenReservation = {
+export type TokenReservation = {
   requestId: string;
   operationId: string;
   userId: string;

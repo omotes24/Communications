@@ -2,7 +2,10 @@ import { act, configure, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TranscriptItem } from "@/components/audio/use-realtime-transcription";
-import { useGlassesInterview } from "@/components/glasses/use-glasses-interview";
+import {
+  glassesTurnQuestion,
+  useGlassesInterview,
+} from "@/components/glasses/use-glasses-interview";
 import { defaultStorage } from "@/lib/storage/browser-store";
 
 // 実時間のタイマーで動かす試験。CI の遅い実行環境でも待ち切れるよう、waitFor の上限を
@@ -420,6 +423,480 @@ describe("glasses interview hook when the wearer restates the topic", () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(answerQuestions).toHaveLength(1);
     expect(view.result.current.turns).toHaveLength(1);
+    view.unmount();
+  });
+});
+
+describe("glasses interview hook with a streamed question check", () => {
+  const encoder = new TextEncoder();
+  let classifyStream: ReadableStreamDefaultController<Uint8Array> | null;
+  let classifyHeaders: Headers | null;
+  let answerBodies: Array<Record<string, unknown>>;
+  let answerSignal: AbortSignal | null;
+
+  function sendEvent(event: string, data: unknown) {
+    classifyStream?.enqueue(
+      encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+    );
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    vi.restoreAllMocks();
+    classifyStream = null;
+    classifyHeaders = null;
+    answerBodies = [];
+    answerSignal = null;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/storage") {
+        return jsonResponse({ storage: defaultStorage });
+      }
+      if (url === "/api/classify-question") {
+        classifyHeaders = new Headers(init?.headers);
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              classifyStream = controller;
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        );
+      }
+      if (url === "/api/generate-answer") {
+        answerBodies.push(
+          JSON.parse(String(init?.body)) as Record<string, unknown>,
+        );
+        answerSignal = init?.signal ?? null;
+        return sseResponse();
+      }
+      return jsonResponse({});
+    });
+  });
+
+  async function renderWithItems(text: string, answerFirst = false) {
+    const view = renderHook(
+      ({ items }: { items: TranscriptItem[] }) =>
+        useGlassesInterview({ items, autoSubmit: true, answerFirst }),
+      { initialProps: { items: [] as TranscriptItem[] } },
+    );
+    await waitFor(() => expect(view.result.current.ready).toBe(true));
+    view.rerender({ items: [remoteItem("item-1", text)] });
+    await waitFor(() => expect(classifyStream).not.toBeNull());
+    return view;
+  }
+
+  it("shows the turn at the decision, before the rest of the check arrives", async () => {
+    const view = await renderWithItems(
+      "その経験の中で一番大変だったことは何ですかね。",
+    );
+    expect(classifyHeaders?.get("accept")).toBe("text/event-stream");
+    expect(view.result.current.turns).toHaveLength(0);
+
+    const question = "その経験の中で一番大変だったことは何ですか。";
+    await act(async () => {
+      sendEvent("decision", { isQuestion: true, question });
+    });
+    // 分類や理由はまだ届いていないが、もう出している。
+    await waitFor(() => expect(view.result.current.turns).toHaveLength(1));
+    expect(view.result.current.latestTurn).toMatchObject({
+      classifiedQuestion: question,
+      category: "other",
+    });
+
+    await act(async () => {
+      sendEvent("done", {
+        isQuestion: true,
+        confidence: 0.95,
+        question,
+        category: "experience",
+        requiresPersonalExample: true,
+        reason: "",
+      });
+      classifyStream?.close();
+    });
+    await waitFor(() =>
+      expect(view.result.current.latestTurn?.category).toBe("experience"),
+    );
+    view.unmount();
+  });
+
+  it("drops the turn at the decision when it is not a question", async () => {
+    const view = await renderWithItems("声は聞こえていますか。");
+    await waitFor(() => expect(answerBodies).toHaveLength(1));
+
+    await act(async () => {
+      sendEvent("decision", { isQuestion: false, question: "" });
+    });
+    await waitFor(() => expect(answerSignal?.aborted).toBe(true));
+    expect(view.result.current.turns).toHaveLength(0);
+    view.unmount();
+  });
+
+  it("uses the full check when no decision was sent first", async () => {
+    const view = await renderWithItems("当社を志望された理由は何でしょうか。");
+    await act(async () => {
+      sendEvent("done", {
+        isQuestion: true,
+        confidence: 0.9,
+        question: "当社を志望された理由は何でしょうか。",
+        category: "motivation",
+        requiresPersonalExample: false,
+        reason: "",
+      });
+      classifyStream?.close();
+    });
+    await waitFor(() => expect(view.result.current.turns).toHaveLength(1));
+    expect(view.result.current.latestTurn?.category).toBe("motivation");
+    view.unmount();
+  });
+
+  it("shows the turn when the check ends without an answer", async () => {
+    const view = await renderWithItems("当社を志望された理由は何でしょうか。");
+    await act(async () => {
+      sendEvent("error", { error: "判定に失敗しました" });
+      classifyStream?.close();
+    });
+    await waitFor(() => expect(view.result.current.turns).toHaveLength(1));
+    view.unmount();
+  });
+
+  it("asks for the answer before the points only when told to", async () => {
+    const first = await renderWithItems("あなたの強みを教えてください。", true);
+    await waitFor(() => expect(answerBodies).toHaveLength(1));
+    expect(answerBodies[0].draftOrder).toBe("answer-first");
+    first.unmount();
+
+    classifyStream = null;
+    const second = await renderWithItems("あなたの弱みを教えてください。");
+    await waitFor(() => expect(answerBodies).toHaveLength(2));
+    expect(answerBodies[1].draftOrder).toBeUndefined();
+    second.unmount();
+  });
+});
+
+describe("glasses interview hook when the question is cut out of an utterance", () => {
+  // 句読点の無い文字起こし。質問は「どういうところだと思いますか？」だけが切り出される。
+  const utterance =
+    "はいありがとうございましたではですね〇〇さんは社会人と学生の違いってどういうところだと思いますか？";
+  const cutQuestion = "どういうところだと思いますか？";
+  const askedQuestion = "社会人と学生の違いは、どういうところだと思いますか？";
+  let classifyBodies: Array<Record<string, unknown>>;
+  let answerBodies: Array<Record<string, unknown>>;
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    vi.restoreAllMocks();
+    classifyBodies = [];
+    answerBodies = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/storage") {
+        return jsonResponse({ storage: defaultStorage });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+        string,
+        unknown
+      >;
+      if (url === "/api/classify-question") {
+        classifyBodies.push(body);
+        return jsonResponse({
+          isQuestion: true,
+          confidence: 0.95,
+          question: body.transcript,
+          category: "other",
+          requiresPersonalExample: false,
+          reason: "",
+        });
+      }
+      if (url === "/api/generate-answer") {
+        answerBodies.push(body);
+        // 発話が添えてあれば、回答案の生成は発話から補った質問文を書く。
+        const question = body.heardContext ? askedQuestion : body.question;
+        const answer = "社会人と学生の違いは、責任の重さだと考えます。";
+        return new Response(
+          [
+            // 質問文を書いている途中（まだ本文が無い）。
+            `event: partial\ndata: ${JSON.stringify({ question: "社会人と" })}\n\n`,
+            `event: partial\ndata: ${JSON.stringify({ question, answer: answer.slice(0, 8) })}\n\n`,
+            `event: done\ndata: ${JSON.stringify({ draft: { ...draft, question, answer } })}\n\n`,
+          ].join(""),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        );
+      }
+      return jsonResponse({});
+    });
+  });
+
+  async function renderWithItems(text: string) {
+    const view = renderHook(
+      ({ items }: { items: TranscriptItem[] }) =>
+        useGlassesInterview({ items, autoSubmit: true }),
+      { initialProps: { items: [] as TranscriptItem[] } },
+    );
+    await waitFor(() => expect(view.result.current.ready).toBe(true));
+    view.rerender({ items: [remoteItem("item-1", text)] });
+    await waitFor(() => expect(answerBodies).toHaveLength(1));
+    return view;
+  }
+
+  it("sends the utterance along with the question that was cut out of it", async () => {
+    const view = await renderWithItems(utterance);
+    // 回答案の生成には、切り出した質問と、質問を含む発話の両方が渡る。
+    expect(answerBodies[0].question).toBe(cutQuestion);
+    expect(answerBodies[0].heardContext).toBe(utterance);
+    // 質問かどうかの判定は、これまでどおり切り出した質問だけで行う。
+    expect(classifyBodies[0].transcript).toBe(cutQuestion);
+    expect(classifyBodies[0]).not.toHaveProperty("heardContext");
+    view.unmount();
+  });
+
+  it("shows the question the answer was written for", async () => {
+    const view = await renderWithItems(utterance);
+    await waitFor(() =>
+      expect(view.result.current.latestTurn?.finalDraft).not.toBeNull(),
+    );
+    const turn = view.result.current.latestTurn;
+    expect(turn?.question).toBe(cutQuestion);
+    expect(turn?.heardContext).toBe(utterance);
+    // 書きかけの「社会人と」ではなく、書き終えた質問文。
+    expect(turn?.askedQuestion).toBe(askedQuestion);
+    expect(turn ? glassesTurnQuestion(turn) : null).toBe(askedQuestion);
+    view.unmount();
+  });
+
+  it("does not answer again when the wearer restates the topic of that question", async () => {
+    const view = await renderWithItems(utterance);
+    await waitFor(() =>
+      expect(view.result.current.latestTurn?.askedQuestion).toBe(askedQuestion),
+    );
+    let result: string | undefined;
+    act(() => {
+      result = view.result.current.submitQuestionCue("社会人と学生の違い");
+    });
+    // 切り出した質問には話題の語が無いが、補った質問文にはある。同じ質問とみなす。
+    expect(result).toBe("duplicate");
+    expect(answerBodies).toHaveLength(1);
+    view.unmount();
+  });
+
+  it("sends no utterance when the question is all that was said", async () => {
+    const question = "あなたの強みを教えてください。";
+    const view = await renderWithItems(`ありがとうございます。${question}`);
+    expect(answerBodies[0].question).toBe(question);
+    expect(answerBodies[0]).not.toHaveProperty("heardContext");
+    await waitFor(() =>
+      expect(view.result.current.latestTurn?.finalDraft).not.toBeNull(),
+    );
+    const turn = view.result.current.latestTurn;
+    expect(turn?.askedQuestion).toBeNull();
+    // 発話を添えていないときは、これまでどおり判定が整えた質問文を出す。
+    expect(turn ? glassesTurnQuestion(turn) : null).toBe(question);
+    view.unmount();
+  });
+});
+
+describe("glasses interview hook showing a question cut out of an utterance", () => {
+  const encoder = new TextEncoder();
+  const utterance =
+    "はいありがとうございましたではですね〇〇さんは社会人と学生の違いってどういうところだと思いますか？";
+  const cutQuestion = "どういうところだと思いますか？";
+  const askedQuestion = "社会人と学生の違いは、どういうところだと思いますか？";
+  const answer = "社会人と学生の違いは、責任の重さだと考えます。";
+  let classifyStream: ReadableStreamDefaultController<Uint8Array> | null;
+  let answerStream: ReadableStreamDefaultController<Uint8Array> | null;
+
+  function send(
+    stream: ReadableStreamDefaultController<Uint8Array> | null,
+    event: string,
+    data: unknown,
+  ) {
+    stream?.enqueue(
+      encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+    );
+  }
+
+  function eventStream(
+    keep: (controller: ReadableStreamDefaultController<Uint8Array>) => void,
+  ): Response {
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          keep(controller);
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream" } },
+    );
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    vi.restoreAllMocks();
+    classifyStream = null;
+    answerStream = null;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/storage") {
+        return jsonResponse({ storage: defaultStorage });
+      }
+      if (url === "/api/classify-question") {
+        return eventStream((controller) => {
+          classifyStream = controller;
+        });
+      }
+      if (url === "/api/generate-answer") {
+        return eventStream((controller) => {
+          answerStream = controller;
+        });
+      }
+      return jsonResponse({});
+    });
+  });
+
+  async function renderWithItems(text: string) {
+    const view = renderHook(
+      ({ items }: { items: TranscriptItem[] }) =>
+        useGlassesInterview({ items, autoSubmit: true }),
+      { initialProps: { items: [] as TranscriptItem[] } },
+    );
+    await waitFor(() => expect(view.result.current.ready).toBe(true));
+    view.rerender({ items: [remoteItem("item-1", text)] });
+    await waitFor(() => expect(classifyStream).not.toBeNull());
+    await waitFor(() => expect(answerStream).not.toBeNull());
+    return view;
+  }
+
+  const decision = { isQuestion: true, question: cutQuestion };
+
+  it("waits for the question the answer was written for, then shows it once", async () => {
+    const view = await renderWithItems(utterance);
+    await act(async () => {
+      send(classifyStream, "decision", decision);
+    });
+    // 質問だと分かったが、補った質問文がまだ無い。切り出した質問のままでは出さない。
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(view.result.current.turns).toHaveLength(0);
+
+    await act(async () => {
+      // 質問文を書いている途中。まだ出さない。
+      send(answerStream, "partial", { question: "社会人と" });
+    });
+    expect(view.result.current.turns).toHaveLength(0);
+
+    await act(async () => {
+      send(answerStream, "partial", {
+        question: askedQuestion,
+        answer: answer.slice(0, 6),
+      });
+    });
+    // 待ち時間（0.6 秒）が切れるのを待たず、届いたところで出す。
+    await waitFor(() => expect(view.result.current.turns).toHaveLength(1), {
+      timeout: 250,
+    });
+    const turn = view.result.current.latestTurn;
+    expect(turn ? glassesTurnQuestion(turn) : null).toBe(askedQuestion);
+    expect(turn?.draft.answer).toBe(answer.slice(0, 6));
+    view.unmount();
+  });
+
+  it("shows the turn at the decision when the answer has already written its question", async () => {
+    const view = await renderWithItems(utterance);
+    await act(async () => {
+      send(answerStream, "partial", {
+        question: askedQuestion,
+        answer: answer.slice(0, 6),
+      });
+    });
+    // 判定がまだなので、出していない。
+    expect(view.result.current.turns).toHaveLength(0);
+    await act(async () => {
+      send(classifyStream, "decision", decision);
+    });
+    // 待たずに出す。
+    await waitFor(() => expect(view.result.current.turns).toHaveLength(1), {
+      timeout: 250,
+    });
+    const turn = view.result.current.latestTurn;
+    expect(turn ? glassesTurnQuestion(turn) : null).toBe(askedQuestion);
+    view.unmount();
+  });
+
+  it("stops waiting after a moment and shows the question as it was checked", async () => {
+    const view = await renderWithItems(utterance);
+    await act(async () => {
+      send(classifyStream, "decision", {
+        isQuestion: true,
+        question: "どういうところだと思いますか。",
+      });
+    });
+    expect(view.result.current.turns).toHaveLength(0);
+    // 回答案が遅れている。0.6 秒待ったら、判定が整えた質問文で出す
+    // （判定の時間切れの 2.5 秒までは待たない）。
+    await waitFor(() => expect(view.result.current.turns).toHaveLength(1), {
+      timeout: 1500,
+    });
+    const shown = view.result.current.latestTurn;
+    expect(shown ? glassesTurnQuestion(shown) : null).toBe(
+      "どういうところだと思いますか。",
+    );
+    // あとから届いたら、補った質問文に替える。
+    await act(async () => {
+      send(answerStream, "partial", {
+        question: askedQuestion,
+        answer: answer.slice(0, 6),
+      });
+    });
+    const later = view.result.current.latestTurn;
+    expect(later ? glassesTurnQuestion(later) : null).toBe(askedQuestion);
+    view.unmount();
+  });
+
+  it("shows the turn when the answer ends without writing anything", async () => {
+    const view = await renderWithItems(utterance);
+    await act(async () => {
+      send(classifyStream, "decision", decision);
+    });
+    expect(view.result.current.turns).toHaveLength(0);
+    await act(async () => {
+      send(answerStream, "error", { error: "混雑しています" });
+      answerStream?.close();
+    });
+    await waitFor(() => expect(view.result.current.turns).toHaveLength(1), {
+      timeout: 250,
+    });
+    expect(view.result.current.latestTurn?.error).toBe("混雑しています");
+    view.unmount();
+  });
+
+  it("still drops the turn when it is not a question", async () => {
+    const view = await renderWithItems(utterance);
+    await act(async () => {
+      send(answerStream, "partial", {
+        question: askedQuestion,
+        answer: answer.slice(0, 6),
+      });
+      send(classifyStream, "decision", { isQuestion: false, question: "" });
+    });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(view.result.current.turns).toHaveLength(0);
+    view.unmount();
+  });
+
+  it("does not wait when the question is all that was said", async () => {
+    const view = await renderWithItems("あなたの強みを教えてください。");
+    await act(async () => {
+      send(classifyStream, "decision", {
+        isQuestion: true,
+        question: "あなたの強みを教えてください。",
+      });
+    });
+    // 回答案がまだ 1 文字も届いていなくても、すぐ出す（これまでどおり）。
+    await waitFor(() => expect(view.result.current.turns).toHaveLength(1), {
+      timeout: 300,
+    });
     view.unmount();
   });
 });

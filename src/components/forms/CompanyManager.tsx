@@ -144,6 +144,13 @@ function extractCompanyInputFromProfile(
   );
 }
 
+/** 会社名が同じかどうか（空白と、全角・半角・大文字小文字の違いは見ない）。 */
+function isSameCompanyName(first: string, second: string): boolean {
+  const normalize = (value: string) =>
+    value.normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+  return normalize(first) === normalize(second);
+}
+
 export function CompanyManager() {
   const companyInputMode = getCompanyInputMode();
   const companyInputCopy = getCompanyInputCopy(companyInputMode);
@@ -164,6 +171,15 @@ export function CompanyManager() {
   // 保存してある、いま開いている会社スロット（学習済みかどうかは保存した内容で見る）。
   const draftCompany =
     storage.companies.find((company) => company.id === draft.id) ?? null;
+  const draftCompanyName = draftCompany
+    ? draftCompany.companyName || draftCompany.label
+    : "";
+  // 開いているスロットを書き換えるのは、会社名がそのスロットのままのときだけ。会社名を
+  // 変えていたら別の会社なので、新しいスロットとして作る。以前は開いているスロットを必ず
+  // 上書きしていて、ページを開くと使用中の会社が自動で開くため、別の会社を調べると
+  // 使用中の会社のスロットが消えていた。
+  const updatesOpenSlot =
+    draftCompany !== null && isSameCompanyName(companyName, draftCompanyName);
   const [autoSelectedCompanyId, setAutoSelectedCompanyId] = useState<
     string | null
   >(null);
@@ -278,6 +294,8 @@ export function CompanyManager() {
       setStatus(companyInputCopy.missing);
       return;
     }
+    // 押した時点で、書き換えるスロットを決める（調べている間に入力欄が変わっても動かさない）。
+    const slotToUpdate = updatesOpenSlot ? draftCompany : null;
     setLoading(true);
     setStatus(null);
     if (progressDoneTimer.current) {
@@ -310,20 +328,21 @@ export function CompanyManager() {
         );
       }
       const researched = parsedCompany.data;
-      const existingCompany = storage.companies.find(
-        (company) => company.id === draft.id,
-      );
-      const companyToSave = existingCompany
+      const companyToSave = slotToUpdate
         ? {
             ...researched,
-            id: existingCompany.id,
-            createdAt: existingCompany.createdAt,
+            id: slotToUpdate.id,
+            createdAt: slotToUpdate.createdAt,
           }
         : researched;
       setDraft(companyToSave);
       actions.saveCompany(companyToSave);
       setAutoSelectedCompanyId(companyToSave.id);
-      setStatus("会社スロットに保存しました。");
+      setStatus(
+        slotToUpdate
+          ? "会社スロットを更新しました。"
+          : "新しい会社スロットとして保存しました。",
+      );
       finishProgress();
     } catch (error) {
       setStatus(toClientErrorMessage(error, "企業調査に失敗しました"));
@@ -508,9 +527,6 @@ export function CompanyManager() {
         <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_360px]">
           <form className="rounded-[30px] bg-white p-5 shadow-sm ring-1 ring-black/[0.06] sm:p-6">
             <div className="grid gap-5 md:grid-cols-2">
-              <p className="rounded-2xl bg-[#f5f5f7] px-4 py-3 text-sm font-medium text-[#6e6e73] md:col-span-2">
-                入力途中の内容はこのブラウザに自動保存されます。別タブへ移動しても、戻ると続きから編集できます。
-              </p>
               <div className="md:col-span-2">
                 <FormField label="自分スロット">
                   <div className="mb-3 rounded-2xl border border-neutral-950/10 bg-white p-3">
@@ -634,9 +650,20 @@ export function CompanyManager() {
                 ) : (
                   <Search className="h-4 w-4" aria-hidden />
                 )}
-                {loading ? "学習中..." : "学習用スロット作成"}
+                {loading
+                  ? "学習中..."
+                  : updatesOpenSlot
+                    ? "このスロットを更新"
+                    : "学習用スロット作成"}
               </button>
             </div>
+            {draftCompany && companyName.trim() ? (
+              <p className="mt-3 text-xs font-medium leading-5 text-[#6e6e73]">
+                {updatesOpenSlot
+                  ? `開いているスロット「${draftCompanyName}」を、調べ直した内容に更新します。`
+                  : `会社名が開いているスロット「${draftCompanyName}」と違うので、新しいスロットとして作成します（「${draftCompanyName}」は残ります）。`}
+              </p>
+            ) : null}
 
             {researchProgress ? (
               <div

@@ -18,13 +18,24 @@ import {
   remoteTranscriptMinimumAutoSubmitGapMs,
   remoteTranscriptQuestionCueDelayMs,
 } from "@/components/audio/transcript-auto-submit";
-import { mergeTranscriptItemsForReading } from "@/components/audio/transcript-items";
+import {
+  heardContextFor,
+  mergeTranscriptItemsForReading,
+} from "@/components/audio/transcript-items";
 import type { TranscriptItem } from "@/components/audio/use-realtime-transcription";
+import {
+  buildConversationContext,
+  mergeAnswerDraft,
+} from "@/lib/answer/answer-stream";
+import {
+  questionCheckAccept,
+  readQuestionCheck,
+  type QuestionDecision,
+} from "@/lib/api/question-check";
+import { readSse } from "@/lib/api/read-sse";
 import {
   answerDraftSchema,
   learnInterviewContextOutputSchema,
-  questionClassificationSchema,
-  type AnswerConversationTurn,
   type AnswerDraft,
   type CompanyProfile,
   type QuestionCategory,
@@ -68,7 +79,24 @@ export type GlassesTurn = {
   pending: boolean;
   /** 本人の言い直しから出した質問なら、その話題。 */
   cueTopic: string | null;
+  /**
+   * 質問を含む面接官の発話。質問を発話の途中から切り出したときだけ入る（回答案の生成に
+   * 添えたもの）。
+   */
+  heardContext: string;
+  /**
+   * 回答案の生成が、発話から補って書いた質問文。heardContext があるときだけ入る。
+   * 切り出した質問（「どういうところだと思いますか」）より、何を聞かれたかが分かる。
+   */
+  askedQuestion: string | null;
+  /** 質問だと判定できていて、askedQuestion が届くのを待っている（まだ出していない）。 */
+  awaitingAskedQuestion: boolean;
 };
+
+/** グラスと画面に出す質問文。発話から補った質問文があれば、それを出す。 */
+export function glassesTurnQuestion(turn: GlassesTurn): string {
+  return turn.askedQuestion ?? turn.classifiedQuestion ?? turn.question;
+}
 
 type AnswerContext = {
   ready: boolean;
@@ -85,9 +113,15 @@ type SsePayload =
   | { error?: string; message?: string };
 
 const remoteAnswerDuplicateWindowMs = 60_000;
-const conversationContextTurns = 6;
 /** 質問かどうかの判定がこの時間で返らなければ、質問として表示する。 */
 const classifyGateTimeoutMs = 2500;
+/**
+ * 質問を発話の途中から切り出したときは、回答案の生成が発話から補って書く質問文を出す。
+ * 質問だと判定できたあと、その質問文をこの時間まで待ってから出す（先に出してすぐ
+ * 書き換えると、グラスの 1 行目が入れ替わって見える）。回答案の本文もほぼ同時に届くので、
+ * 読み始められる時刻は変わらない。届かなければ、判定が整えた質問文で出す。
+ */
+const askedQuestionWaitMs = 600;
 /** 自分の読み上げかどうかを確かめる、直近の発話の数。 */
 const ownReadingCheckItems = 6;
 /**
@@ -155,6 +189,7 @@ async function postJsonWithRetry(
   operationId: string,
   body: unknown,
   signal: AbortSignal | undefined,
+  accept?: string,
 ): Promise<Response> {
   for (let attempt = 0; ; attempt += 1) {
     try {
@@ -162,6 +197,7 @@ async function postJsonWithRetry(
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          ...(accept ? { Accept: accept } : {}),
           "x-operation-id": operationId,
           "x-request-id": createClientId(),
         },
@@ -190,76 +226,6 @@ async function postJsonWithRetry(
   }
 }
 
-function mergeDraft(
-  current: Partial<AnswerDraft>,
-  next: Partial<AnswerDraft>,
-): Partial<AnswerDraft> {
-  return {
-    ...current,
-    ...next,
-    talkingPoints: next.talkingPoints ?? current.talkingPoints,
-    evidenceUsed: next.evidenceUsed ?? current.evidenceUsed,
-    missingInformation: next.missingInformation ?? current.missingInformation,
-  };
-}
-
-async function readSse(
-  response: Response,
-  onEvent: (event: string, data: SsePayload) => void,
-): Promise<void> {
-  const reader = response.body?.getReader();
-  if (!reader) {
-    throw new Error("ストリームを読み取れませんでした");
-  }
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) {
-      break;
-    }
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split("\n\n");
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      const lines = frame.split("\n");
-      const eventLine = lines.find((line) => line.startsWith("event: "));
-      const dataLine = lines.find((line) => line.startsWith("data: "));
-      if (!eventLine || !dataLine) {
-        continue;
-      }
-      onEvent(
-        eventLine.slice("event: ".length),
-        JSON.parse(dataLine.slice("data: ".length)) as SsePayload,
-      );
-    }
-  }
-}
-
-function compactForContext(text: string, maxLength: number): string {
-  return Array.from(text.replace(/\s+/g, " ").trim())
-    .slice(0, maxLength)
-    .join("");
-}
-
-function buildConversationContext(
-  turns: GlassesTurn[],
-): AnswerConversationTurn[] {
-  return turns
-    .map((turn) => ({
-      question: compactForContext(
-        turn.finalDraft?.question ?? turn.question,
-        220,
-      ),
-      answer: compactForContext(
-        turn.finalDraft?.answer ?? turn.draft.answer ?? "",
-        360,
-      ),
-    }))
-    .filter((turn) => turn.question && turn.answer)
-    .slice(-conversationContextTurns);
-}
-
 /**
  * グラス用の面接セッション。
  * 文字起こし（相手の発話）から質問を拾い、質問判定 → 回答案の生成までを回す。
@@ -269,9 +235,15 @@ function buildConversationContext(
 export function useGlassesInterview({
   items,
   autoSubmit,
+  answerFirst = false,
 }: {
   items: TranscriptItem[];
   autoSubmit: boolean;
+  /**
+   * 回答本文を要点より先に書かせる。出てきた本文をそのまま読む表示（原稿表示）で使うと、
+   * 本文の出始めが早くなる。
+   */
+  answerFirst?: boolean;
 }) {
   const {
     ready,
@@ -303,9 +275,17 @@ export function useGlassesInterview({
   const submittedFingerprintsRef = useRef<Map<string, number>>(new Map());
   const pendingSubmitTimerRef = useRef<number | null>(null);
   const lastAutoSubmittedAtRef = useRef(0);
-  const latestCandidateRef = useRef<{ id: string; text: string } | null>(null);
+  const latestCandidateRef = useRef<{
+    id: string;
+    text: string;
+    heard: string;
+  } | null>(null);
   const latestRemoteTextRef = useRef("");
   const resumeBaselineTextRef = useRef("");
+  const answerFirstRef = useRef(answerFirst);
+  useEffect(() => {
+    answerFirstRef.current = answerFirst;
+  }, [answerFirst]);
 
   const answerCompanies = useMemo(
     () => (activeCompany ? [activeCompany] : activeCompanies),
@@ -395,6 +375,8 @@ export function useGlassesInterview({
       rawQuestion: string,
       source: GlassesTurnSource,
       cueTopic: string | null = null,
+      // 質問を含む面接官の発話。質問を発話の途中から切り出したときに、回答案の生成へ添える。
+      heardContext = "",
     ): Promise<void> => {
       const context = contextRef.current;
       const question = normalizeCommonTranscriptErrors(rawQuestion).trim();
@@ -463,6 +445,9 @@ export function useGlassesInterview({
           // 読んでいる途中の回答案を差し替えてしまうのを防ぐ。
           pending: source === "remote-audio",
           cueTopic,
+          heardContext,
+          askedQuestion: null,
+          awaitingAskedQuestion: false,
         },
       ]);
 
@@ -475,15 +460,64 @@ export function useGlassesInterview({
         commitTurns((current) => current.filter((turn) => turn.id !== turnId));
       };
       const revealTurn = (update: Partial<GlassesTurn> = {}) => {
-        updateTurn(turnId, { ...update, pending: false });
+        updateTurn(turnId, {
+          ...update,
+          pending: false,
+          awaitingAskedQuestion: false,
+        });
       };
       const isPending = () =>
         turnsRef.current.find((turn) => turn.id === turnId)?.pending ?? false;
       const gateTimer = window.setTimeout(revealTurn, classifyGateTimeoutMs);
+      let askedQuestionTimer: number | null = null;
+      /**
+       * 質問だと判定できたターンを出す。発話から補った質問文がまだ届いていなければ、
+       * 少しだけ待つ（届いたところで、回答案の受け取りの側が出す）。
+       */
+      const revealDecided = (classifiedQuestion: string) => {
+        const turn = turnsRef.current.find((item) => item.id === turnId);
+        if (
+          turn?.pending &&
+          turn.heardContext &&
+          !turn.askedQuestion &&
+          turn.loading
+        ) {
+          updateTurn(turnId, {
+            classifiedQuestion,
+            awaitingAskedQuestion: true,
+          });
+          askedQuestionTimer = window.setTimeout(
+            revealTurn,
+            askedQuestionWaitMs,
+          );
+          return;
+        }
+        revealTurn({ classifiedQuestion });
+      };
 
       // 質問かどうかの判定は、回答案の生成と同時に走らせる。判定を待ってから生成を始めると、
       // そのぶん回答が遅れる。「質問ではない」と返ったら、生成を止めてこのターンを捨てる。
+      // 判定は途中経過つきで受け取り、質問かどうかが分かった時点で出すか捨てるかを決める
+      // （分類や理由が出終わるのを待たない）。
       const classify = async (): Promise<void> => {
+        /** 出すか捨てるかを決める。捨てたら false。 */
+        const decide = (decision: QuestionDecision): boolean => {
+          const answerQuestion = decision.question || question;
+          const fingerprint = createTranscriptSubmitFingerprint(answerQuestion);
+          if (source === "remote-audio") {
+            remoteQuestionKeysRef.current.set(fingerprint, Date.now());
+            if (
+              isPending() &&
+              (!decision.isQuestion ||
+                (!followUp && hasSimilarRemoteTurn(answerQuestion, turnId)))
+            ) {
+              discardTurn();
+              return false;
+            }
+          }
+          revealDecided(answerQuestion);
+          return true;
+        };
         try {
           const classifyResponse = await postJsonWithRetry(
             "/api/classify-question",
@@ -494,39 +528,26 @@ export function useGlassesInterview({
               source: source === "self-cue" ? "manual" : source,
             },
             controller.signal,
+            questionCheckAccept,
           );
           if (!classifyResponse.ok) {
             // 判定できないときは、質問として扱う。
             revealTurn();
             return;
           }
-          const classification = questionClassificationSchema.parse(
-            await classifyResponse.json(),
+          let kept: boolean | null = null;
+          const classification = await readQuestionCheck(
+            classifyResponse,
+            (decision) => {
+              kept = decide(decision);
+            },
           );
-          const answerQuestion = classification.question || question;
-          if (source === "remote-audio" && isPending()) {
-            if (
-              !classification.isQuestion ||
-              (!followUp && hasSimilarRemoteTurn(answerQuestion, turnId))
-            ) {
-              remoteQuestionKeysRef.current.set(
-                createTranscriptSubmitFingerprint(answerQuestion),
-                Date.now(),
-              );
-              discardTurn();
-              return;
-            }
+          if (kept === null) {
+            // 判定が届かないまま終わったら、質問として扱う。
+            revealTurn();
+          } else if (kept && classification) {
+            updateTurn(turnId, { category: classification.category });
           }
-          if (source === "remote-audio") {
-            remoteQuestionKeysRef.current.set(
-              createTranscriptSubmitFingerprint(answerQuestion),
-              Date.now(),
-            );
-          }
-          revealTurn({
-            category: classification.category,
-            classifiedQuestion: answerQuestion,
-          });
         } catch (caught) {
           if (
             !(caught instanceof DOMException && caught.name === "AbortError")
@@ -556,6 +577,10 @@ export function useGlassesInterview({
             answerLanguage: "ja",
             fermiEstimationMode: false,
             selfSlot: "",
+            ...(answerFirstRef.current
+              ? { draftOrder: "answer-first" as const }
+              : {}),
+            ...(heardContext ? { heardContext } : {}),
           },
           controller.signal,
         );
@@ -566,7 +591,8 @@ export function useGlassesInterview({
           throw new Error(data?.error ?? "回答生成に失敗しました");
         }
 
-        await readSse(answerResponse, (event, data) => {
+        await readSse(answerResponse, (event, payload) => {
+          const data = payload as SsePayload;
           if (event === "error" && "error" in data) {
             updateTurn(turnId, {
               error: data.error ?? "回答生成に失敗しました",
@@ -574,14 +600,38 @@ export function useGlassesInterview({
           }
           if (event === "partial") {
             const partial = data as Partial<AnswerDraft>;
-            updateTurn(turnId, (turn) => ({
-              ...turn,
-              draft: mergeDraft(turn.draft, partial),
-            }));
+            // 質問文は回答案の最初の項目。次の項目（本文か要点）が出始めたら、書き終えている。
+            const questionWritten =
+              Boolean(partial.answer) ||
+              (partial.talkingPoints?.length ?? 0) > 0;
+            updateTurn(turnId, (turn) => {
+              const written = Boolean(turn.heardContext) && questionWritten;
+              return {
+                ...turn,
+                draft: mergeAnswerDraft(turn.draft, partial),
+                askedQuestion:
+                  turn.askedQuestion ??
+                  (written ? partial.question?.trim() || null : null),
+                // 質問だと判定済みで、この質問文を待っていた。届いたので出す。
+                ...(turn.awaitingAskedQuestion && written
+                  ? { pending: false, awaitingAskedQuestion: false }
+                  : {}),
+              };
+            });
           }
           if (event === "done" && "draft" in data && data.draft) {
             const parsed = answerDraftSchema.parse(data.draft);
-            updateTurn(turnId, { finalDraft: parsed, draft: parsed });
+            updateTurn(turnId, (turn) => ({
+              ...turn,
+              finalDraft: parsed,
+              draft: parsed,
+              askedQuestion:
+                turn.askedQuestion ??
+                (turn.heardContext ? parsed.question.trim() || null : null),
+              ...(turn.awaitingAskedQuestion
+                ? { pending: false, awaitingAskedQuestion: false }
+                : {}),
+            }));
           }
         });
       } catch (caught) {
@@ -594,7 +644,17 @@ export function useGlassesInterview({
         });
       } finally {
         controllersRef.current.delete(turnId);
-        updateTurn(turnId, { loading: false });
+        if (askedQuestionTimer !== null) {
+          window.clearTimeout(askedQuestionTimer);
+        }
+        // 回答案の受け取りが終わった。補った質問文を待っていたターンは、ここで出す。
+        updateTurn(turnId, (turn) => ({
+          ...turn,
+          loading: false,
+          ...(turn.awaitingAskedQuestion
+            ? { pending: false, awaitingAskedQuestion: false }
+            : {}),
+        }));
       }
     },
     [commitTurns, hasSimilarRemoteTurn, updateTurn],
@@ -658,7 +718,7 @@ export function useGlassesInterview({
   }, [answerScript, readingItems]);
 
   const submitRemoteTranscript = useCallback(
-    (id: string, text: string, enforceGap: boolean) => {
+    (id: string, text: string, enforceGap: boolean, heard = "") => {
       const normalized = normalizeTranscriptForSubmit(text);
       if (!isSubmittableTranscript(normalized)) {
         return;
@@ -690,7 +750,7 @@ export function useGlassesInterview({
       submittedFingerprintsRef.current.set(fingerprint, now);
       lastAutoSubmittedAtRef.current = now;
       resumeBaselineTextRef.current = latestRemoteTextRef.current || normalized;
-      void runTurn(normalized, "remote-audio");
+      void runTurn(normalized, "remote-audio", null, heard);
     },
     [runTurn],
   );
@@ -737,14 +797,21 @@ export function useGlassesInterview({
     ) {
       return;
     }
-    latestCandidateRef.current = { id: candidateItem.id, text: question };
+    // 質問は発話の途中から切り出すことがある。何について聞かれているかを回答案の生成が
+    // 取り違えないよう、質問を含む発話を添える。
+    const heard = heardContextFor(candidateItem, items, question);
+    latestCandidateRef.current = {
+      id: candidateItem.id,
+      text: question,
+      heard,
+    };
 
     if (candidateItem.final) {
       if (!complete) {
         return;
       }
       clearPendingSubmitTimer();
-      submitRemoteTranscript(candidateItem.id, question, false);
+      submitRemoteTranscript(candidateItem.id, question, false, heard);
       return;
     }
 
@@ -757,13 +824,24 @@ export function useGlassesInterview({
           pendingSubmitTimerRef.current = null;
           const candidate = latestCandidateRef.current;
           if (candidate) {
-            submitRemoteTranscript(candidate.id, candidate.text, true);
+            submitRemoteTranscript(
+              candidate.id,
+              candidate.text,
+              true,
+              candidate.heard,
+            );
           }
         },
         Math.max(remoteTranscriptQuestionCueDelayMs, remainingGapMs),
       );
     }
-  }, [autoSubmit, clearPendingSubmitTimer, heardItems, submitRemoteTranscript]);
+  }, [
+    autoSubmit,
+    clearPendingSubmitTimer,
+    heardItems,
+    items,
+    submitRemoteTranscript,
+  ]);
 
   useEffect(() => {
     const controllers = controllersRef.current;
@@ -881,7 +959,14 @@ export function useGlassesInterview({
       // 話題の語がすべて入っている質問なら、同じ話題とみなす。一部しか入っていない
       // （聞き違えた「その前提に含めて…」に「目標と前提」と言い直した）なら、言い直しを優先する。
       const sameTopic = (turn: GlassesTurn) =>
-        [turn.cueTopic, turn.question, turn.classifiedQuestion].some(
+        [
+          turn.cueTopic,
+          turn.question,
+          turn.classifiedQuestion,
+          // 発話から補った質問文（「社会人と学生の違いについて」）。発話そのもの
+          // （heardContext）は長く、話題の字がたまたま入りやすいので、ここでは比べない。
+          turn.askedQuestion,
+        ].some(
           (text) =>
             Boolean(text) &&
             topicOverlap(topic, text ?? "") >= cueCoveredOverlap,
@@ -979,6 +1064,8 @@ export function useGlassesInterview({
     ownReadingText,
     /** false のときは保存先に接続できておらず、スロットを読めていない。 */
     storageConnected: cloudSyncEnabled,
+    /** PC など、ほかの端末で変えたスロットをいま読み直す。 */
+    refreshStorage: actions.refresh,
     profiles: storage.profiles,
     companies: storage.companies,
     selectedProfileIds: activeProfiles.map((profile) => profile.id),

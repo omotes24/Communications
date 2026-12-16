@@ -13,15 +13,23 @@ import {
 
 import { FormField, textareaClassName } from "@/components/forms/FormField";
 import {
+  buildConversationContext,
+  mergeAnswerDraft,
+} from "@/lib/answer/answer-stream";
+import {
   buildQuickAnswerDraft,
   quickDraftDelayMs,
 } from "@/lib/answer/quick-draft";
 import {
+  questionCheckAccept,
+  readQuestionCheck,
+  type QuestionDecision,
+} from "@/lib/api/question-check";
+import { readSse } from "@/lib/api/read-sse";
+import {
   answerDraftSchema,
-  questionClassificationSchema,
   type AnswerDraft,
   type AnswerLanguage,
-  type AnswerConversationTurn,
   type AnswerModelMode,
   type QuestionCategory,
   type QuestionClassification,
@@ -44,6 +52,11 @@ type SsePayload =
 type AnswerWorkbenchProps = {
   mode: "support" | "practice";
   initialQuestion?: string;
+  /**
+   * initialQuestion を含む面接官の発話。質問を発話の途中から切り出したときに、
+   * 回答案の生成へ添える（聞き取った質問のときだけ渡される）。
+   */
+  initialHeardContext?: string;
   autoSource?: "manual" | "remote-audio" | "practice";
   autoGenerate?: boolean;
   autoRunId?: string;
@@ -57,31 +70,21 @@ type AnswerSource = NonNullable<AnswerWorkbenchProps["autoSource"]>;
 
 const publicAiProvider =
   process.env.NEXT_PUBLIC_AI_PROVIDER === "groq" ? "groq" : "openai";
-// 回答の生成だけ Mercury に切り替えているとき（サーバーの AI_TEXT_PROVIDER=mercury）の表示用。
-const publicTextProvider =
-  process.env.NEXT_PUBLIC_AI_TEXT_PROVIDER === "mercury"
-    ? "mercury"
-    : publicAiProvider;
 
 const answerModelOptions: Array<{
   mode: AnswerModelMode;
   label: string;
   description: string;
 }> =
-  publicTextProvider === "mercury"
+  publicAiProvider === "groq"
     ? [
-        { mode: "standard", label: "Mercury", description: "高速" },
-        { mode: "fermi", label: "Mercury", description: "高精度" },
+        { mode: "standard", label: "Groq 20B", description: "高速" },
+        { mode: "fermi", label: "Groq 120B", description: "高精度" },
       ]
-    : publicAiProvider === "groq"
-      ? [
-          { mode: "standard", label: "Groq 20B", description: "高速" },
-          { mode: "fermi", label: "Groq 120B", description: "高精度" },
-        ]
-      : [
-          { mode: "standard", label: "6 Luna", description: "高速" },
-          { mode: "fermi", label: "6.1 Terra", description: "高精度" },
-        ];
+    : [
+        { mode: "standard", label: "6 Luna", description: "高速" },
+        { mode: "fermi", label: "6.1 Terra", description: "高精度" },
+      ];
 
 const remoteAnswerDuplicateWindowMs = 60_000;
 
@@ -95,6 +98,8 @@ type AnswerTurn = {
   companySlotLabels: string[];
   selfSlotSnapshot: string;
   question: string;
+  /** 質問を含む面接官の発話（聞き取った質問のとき）。出し直すときにも添える。 */
+  heardContext: string;
   classification: QuestionClassification | null;
   category: QuestionCategory;
   draft: Partial<AnswerDraft>;
@@ -106,17 +111,19 @@ type AnswerTurn = {
   createdAt: string;
 };
 
-function mergeDraft(
-  current: Partial<AnswerDraft>,
-  next: Partial<AnswerDraft>,
-): Partial<AnswerDraft> {
-  return {
-    ...current,
-    ...next,
-    talkingPoints: next.talkingPoints ?? current.talkingPoints,
-    evidenceUsed: next.evidenceUsed ?? current.evidenceUsed,
-    missingInformation: next.missingInformation ?? current.missingInformation,
-  };
+/**
+ * 画面に出す質問文。質問を発話の途中から切り出したとき（heardContext があるとき）は、
+ * 回答案の生成が発話から補って書いた質問文を出す（「どういうところだと思いますか」より、
+ * 何を聞かれたかが分かる）。本文が出始めるまでは書きかけなので、聞き取った文のまま出す。
+ */
+function turnDisplayQuestion(turn: AnswerTurn): string {
+  if (!turn.heardContext) {
+    return turn.question;
+  }
+  const written =
+    turn.finalDraft?.question ??
+    (turn.draft.answer ? turn.draft.question : undefined);
+  return written?.trim() || turn.question;
 }
 
 function renderEmphasizedText(text: string): ReactNode[] {
@@ -132,70 +139,10 @@ function renderEmphasizedText(text: string): ReactNode[] {
   });
 }
 
-async function readSse(
-  response: Response,
-  onEvent: (event: string, data: SsePayload) => void,
-) {
-  const reader = response.body?.getReader();
-  if (!reader) {
-    throw new Error("ストリームを読み取れませんでした");
-  }
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) {
-      break;
-    }
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split("\n\n");
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      const eventLine = frame
-        .split("\n")
-        .find((line) => line.startsWith("event: "));
-      const dataLine = frame
-        .split("\n")
-        .find((line) => line.startsWith("data: "));
-      if (!eventLine || !dataLine) {
-        continue;
-      }
-      onEvent(
-        eventLine.slice("event: ".length),
-        JSON.parse(dataLine.slice("data: ".length)) as SsePayload,
-      );
-    }
-  }
-}
-
-function compactForContext(text: string, maxLength: number): string {
-  return Array.from(text.replace(/\s+/g, " ").trim())
-    .slice(0, maxLength)
-    .join("");
-}
-
-function buildConversationContext(
-  turns: AnswerTurn[],
-): AnswerConversationTurn[] {
-  return turns
-    .map((turn) => ({
-      question: compactForContext(
-        turn.finalDraft?.question ?? turn.question,
-        220,
-      ),
-      answer: compactForContext(
-        turn.finalDraft?.answer ?? turn.draft.answer ?? "",
-        360,
-      ),
-    }))
-    .filter((turn) => turn.question && turn.answer)
-    .slice(-6);
-}
-
 export function AnswerWorkbench({
   mode,
   initialQuestion = "",
+  initialHeardContext = "",
   autoSource = "manual",
   autoGenerate = false,
   autoRunId,
@@ -316,6 +263,7 @@ export function AnswerWorkbench({
       nextQuestion = question,
       source: AnswerSource = autoSource,
       requestedTurnId?: string,
+      heardContext = "",
     ) => {
       const normalizedQuestion =
         normalizeCommonTranscriptErrors(nextQuestion).trim();
@@ -377,6 +325,7 @@ export function AnswerWorkbench({
             companySlotLabels,
             selfSlotSnapshot,
             question: normalizedQuestion,
+            heardContext,
             classification: null,
             category: turnCategory,
             draft: {},
@@ -414,11 +363,15 @@ export function AnswerWorkbench({
       }, quickDraftDelayMs);
       quickDraftTimersRef.current.set(turnId, quickDraftTimer);
 
-      try {
+      /** 質問判定を受け取る。途中経過つきで返ってきたら、質問の文が分かった時点で onDecision を呼ぶ。 */
+      const requestClassification = async (
+        onDecision: (decision: QuestionDecision) => void,
+      ): Promise<QuestionClassification | null> => {
         const classifyResponse = await fetch("/api/classify-question", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
+            Accept: questionCheckAccept,
             "x-operation-id": operationId,
             "x-request-id": crypto.randomUUID(),
           },
@@ -432,42 +385,56 @@ export function AnswerWorkbench({
         if (!classifyResponse.ok) {
           throw new Error("質問判定に失敗しました");
         }
-        const classificationResult = questionClassificationSchema.parse(
-          await classifyResponse.json(),
-        );
-        turnCategory = classificationResult.category;
-        const answerQuestion =
-          classificationResult.question || normalizedQuestion;
-        if (
-          source === "remote-audio" &&
-          hasSimilarRemoteQuestionTurn(answerQuestion, turnId)
-        ) {
-          clearQuickDraftTimer(turnId);
-          controllersRef.current.delete(turnId);
-          remoteQuestionKeysRef.current.set(
-            createTranscriptSubmitFingerprint(answerQuestion),
-            Date.now(),
-          );
-          setTurns((current) => {
-            const nextTurns = current.filter((turn) => turn.id !== turnId);
-            turnsRef.current = nextTurns;
-            return nextTurns;
-          });
-          return;
-        }
-        if (source === "remote-audio") {
-          remoteQuestionKeysRef.current.set(
-            createTranscriptSubmitFingerprint(answerQuestion),
-            Date.now(),
-          );
-        }
-        updateTurn(turnId, {
-          classification: classificationResult,
-          category: classificationResult.category,
-          question:
-            answerLanguage === "en" ? answerQuestion : normalizedQuestion,
-        });
+        return readQuestionCheck(classifyResponse, onDecision);
+      };
 
+      /** このターンを捨てる（回答案の生成も止める）。 */
+      const discardTurn = () => {
+        clearQuickDraftTimer(turnId);
+        controller.abort();
+        controllersRef.current.delete(turnId);
+        setTurns((current) => {
+          const nextTurns = current.filter((turn) => turn.id !== turnId);
+          turnsRef.current = nextTurns;
+          return nextTurns;
+        });
+      };
+
+      /**
+       * 聞き取った発話が質問ではなかったら（面接官の自己紹介や相づちを、質問の形をした文として
+       * 拾ったとき）、このターンを捨てる。捨てたら true。手で入れた質問は捨てない。
+       */
+      const discardIfNotQuestion = (decision: QuestionDecision): boolean => {
+        if (source !== "remote-audio" || decision.isQuestion) {
+          return false;
+        }
+        discardTurn();
+        return true;
+      };
+
+      /**
+       * 聞き取った質問が、すでに出ている質問と同じなら、このターンを捨てる。捨てたら true。
+       */
+      const discardIfDuplicate = (answerQuestion: string): boolean => {
+        if (source !== "remote-audio") {
+          return false;
+        }
+        const duplicate = hasSimilarRemoteQuestionTurn(answerQuestion, turnId);
+        remoteQuestionKeysRef.current.set(
+          createTranscriptSubmitFingerprint(answerQuestion),
+          Date.now(),
+        );
+        if (!duplicate) {
+          return false;
+        }
+        discardTurn();
+        return true;
+      };
+
+      const requestAnswer = async (
+        answerQuestion: string,
+        category: QuestionCategory,
+      ): Promise<void> => {
         const answerResponse = await fetch("/api/generate-answer", {
           method: "POST",
           headers: {
@@ -477,7 +444,7 @@ export function AnswerWorkbench({
           },
           body: JSON.stringify({
             question: answerQuestion,
-            category: classificationResult.category,
+            category,
             profile: activeProfile,
             company: activeCompany,
             profiles: activeProfiles,
@@ -489,6 +456,9 @@ export function AnswerWorkbench({
             fermiEstimationMode: fermiModeSnapshot,
             selfSlot: selfSlotSnapshot,
             answerLengthTarget: lengthTarget ?? undefined,
+            // この画面に出すのは回答本文だけなので、本文を要点より先に書かせる。
+            draftOrder: "answer-first",
+            ...(heardContext ? { heardContext } : {}),
           }),
           signal: controller.signal,
         });
@@ -499,7 +469,8 @@ export function AnswerWorkbench({
           throw new Error(data?.error ?? "回答生成に失敗しました");
         }
 
-        await readSse(answerResponse, (event, data) => {
+        await readSse(answerResponse, (event, payload) => {
+          const data = payload as SsePayload;
           if (event === "error" && "error" in data) {
             updateTurn(turnId, {
               error: data.error ?? "回答生成に失敗しました",
@@ -516,7 +487,7 @@ export function AnswerWorkbench({
             }
             updateTurn(turnId, (turn) => ({
               ...turn,
-              draft: mergeDraft(turn.draft, partial),
+              draft: mergeAnswerDraft(turn.draft, partial),
             }));
           }
           if (event === "done" && "draft" in data && data.draft) {
@@ -530,6 +501,54 @@ export function AnswerWorkbench({
             });
           }
         });
+      };
+
+      try {
+        if (answerLanguage === "en") {
+          // 英語面接では、判定が返す日本語訳を質問として使うので、判定を待ってから生成する。
+          const classificationResult = await requestClassification(
+            () => undefined,
+          );
+          if (!classificationResult) {
+            throw new Error("質問判定に失敗しました");
+          }
+          if (discardIfNotQuestion(classificationResult)) {
+            return;
+          }
+          turnCategory = classificationResult.category;
+          const answerQuestion =
+            classificationResult.question || normalizedQuestion;
+          if (discardIfDuplicate(answerQuestion)) {
+            return;
+          }
+          updateTurn(turnId, {
+            classification: classificationResult,
+            category: classificationResult.category,
+            question: answerQuestion,
+          });
+          await requestAnswer(answerQuestion, classificationResult.category);
+          return;
+        }
+
+        // 日本語の面接では、質問判定と回答案の生成を同時に走らせる。判定を待ってから生成を
+        // 始めると、そのぶん回答が遅れる（判定に 1 秒前後かかる）。判定は、質問ではない発話と
+        // 同じ質問の二重出しを捨てることと、分類の記録に使う。判定に失敗しても回答案は出す。
+        void requestClassification((decision) => {
+          if (!discardIfNotQuestion(decision)) {
+            discardIfDuplicate(decision.question || normalizedQuestion);
+          }
+        })
+          .then((classificationResult) => {
+            if (classificationResult && !controller.signal.aborted) {
+              turnCategory = classificationResult.category;
+              updateTurn(turnId, {
+                classification: classificationResult,
+                category: classificationResult.category,
+              });
+            }
+          })
+          .catch(() => undefined);
+        await requestAnswer(normalizedQuestion, turnCategory);
       } catch (caught) {
         clearQuickDraftTimer(turnId);
         if (caught instanceof DOMException && caught.name === "AbortError") {
@@ -574,12 +593,18 @@ export function AnswerWorkbench({
       return;
     }
     lastAutoRunRef.current = autoRunId;
-    void classifyAndGenerate(initialQuestion, autoSource, autoRunId);
+    void classifyAndGenerate(
+      initialQuestion,
+      autoSource,
+      autoRunId,
+      initialHeardContext,
+    );
   }, [
     autoGenerate,
     autoRunId,
     autoSource,
     classifyAndGenerate,
+    initialHeardContext,
     initialQuestion,
     ready,
   ]);
@@ -869,8 +894,15 @@ export function AnswerWorkbench({
                       <div className="flex shrink-0 flex-wrap items-center gap-2">
                         <button
                           type="button"
+                          // 押した人の操作として出し直す。聞き取った質問のまま渡すと、
+                          // 「もう出ている質問」とみなされて何も起きない。
                           onClick={() =>
-                            classifyAndGenerate(turn.question, turn.source)
+                            classifyAndGenerate(
+                              turn.question,
+                              "manual",
+                              undefined,
+                              turn.heardContext,
+                            )
                           }
                           disabled={turn.loading}
                           className={cn(
@@ -916,7 +948,7 @@ export function AnswerWorkbench({
                           )}
                         >
                           <p className="whitespace-pre-wrap text-[12px] font-semibold leading-[22px]">
-                            {turn.question}
+                            {turnDisplayQuestion(turn)}
                           </p>
                         </div>
                       </div>

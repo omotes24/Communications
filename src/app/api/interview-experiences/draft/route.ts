@@ -4,7 +4,6 @@ import { zodTextFormat } from "openai/helpers/zod";
 
 import { requireAdminApiUser } from "@/lib/auth/admin";
 import { isInterviewExperienceEnabled } from "@/lib/features/server";
-import { generateMercuryStructured } from "@/lib/ai/mercury";
 import { createOpenAIClient } from "@/lib/openai/client";
 import { getServerEnv, structuredOutputModel } from "@/lib/openai/env";
 import { toPublicError } from "@/lib/privacy/logging";
@@ -130,7 +129,7 @@ export async function POST(request: Request): Promise<Response> {
       requestId,
       operationId,
       feature: "summarize-interview-experience",
-      provider: env.TEXT_PROVIDER,
+      provider: env.AI_PROVIDER,
       model,
       estimatedAmount: adjustTextReservationForModel(
         model,
@@ -183,32 +182,21 @@ export async function POST(request: Request): Promise<Response> {
         "以下は非公開の文字起こしです。個人情報を除き、回答本文を再利用せずに正規化してください。",
         transcript,
       ].join("\n\n");
-      const response =
-        env.TEXT_PROVIDER === "mercury"
-          ? await generateMercuryStructured({
-              env,
-              model,
-              instructions,
-              input,
-              schema: interviewExperienceDraftSchema,
-              name: "interview_experience",
-              signal: request.signal,
-            })
-          : await createOpenAIClient().responses.parse(
-              {
-                model,
-                instructions,
-                input,
-                text: {
-                  format: zodTextFormat(
-                    interviewExperienceDraftSchema,
-                    "interview_experience",
-                  ),
-                },
-                store: false,
-              },
-              { signal: request.signal },
-            );
+      const response = await createOpenAIClient().responses.parse(
+        {
+          model,
+          instructions,
+          input,
+          text: {
+            format: zodTextFormat(
+              interviewExperienceDraftSchema,
+              "interview_experience",
+            ),
+          },
+          store: false,
+        },
+        { signal: request.signal },
+      );
       if (!response.output_parsed) {
         await releaseAiTokenReservation(reservation, "parse_failed");
         return privateJsonError(

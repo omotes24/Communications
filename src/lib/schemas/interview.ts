@@ -220,6 +220,23 @@ export const answerDraftSchema = z.object({
 
 export type AnswerDraft = z.infer<typeof answerDraftSchema>;
 
+/**
+ * 回答本文を要点より先に書かせる並び。項目は answerDraftSchema と同じで、順番だけが違う
+ * （構造化出力は、スキーマに並べた順に書かれる）。出てきた本文をすぐ読み始める画面
+ * （グラスの原稿表示）で使う。実測で、本文の出始めが約 0.4 秒早い。
+ */
+export const answerFirstDraftSchema = z.object({
+  question: answerDraftSchema.shape.question,
+  answer: answerDraftSchema.shape.answer,
+  talkingPoints: answerDraftSchema.shape.talkingPoints,
+  evidenceUsed: answerDraftSchema.shape.evidenceUsed,
+  missingInformation: answerDraftSchema.shape.missingInformation,
+  caution: answerDraftSchema.shape.caution,
+});
+
+export const answerDraftOrderSchema = z.enum(["points-first", "answer-first"]);
+export type AnswerDraftOrder = z.infer<typeof answerDraftOrderSchema>;
+
 export const answerConversationTurnSchema = z.object({
   question: z.string(),
   answer: z.string(),
@@ -261,6 +278,13 @@ export const generateAnswerRequestSchema = z.object({
   fermiEstimationMode: z.boolean().optional(),
   selfSlot: z.string().trim().max(2000).optional(),
   answerLengthTarget: z.number().int().min(300).max(900).optional(),
+  /** 回答案の項目を書く順番。省くと、要点が先（points-first）。 */
+  draftOrder: answerDraftOrderSchema.optional(),
+  /**
+   * 質問を含む面接官の発話。質問を発話の途中から切り出したときに、何について聞かれて
+   * いるかを補うために添える（送る側は buildHeardContext で 240 字までに限る）。
+   */
+  heardContext: z.string().trim().max(1000).optional(),
 });
 
 export type GenerateAnswerRequest = z.infer<typeof generateAnswerRequestSchema>;

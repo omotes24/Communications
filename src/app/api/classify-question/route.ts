@@ -1,10 +1,11 @@
 import { zodTextFormat } from "openai/helpers/zod";
 
 import { requireApiUser } from "@/lib/auth/server";
-import { generateMercuryStructured } from "@/lib/ai/mercury";
 import { createOpenAIClient } from "@/lib/openai/client";
-import { getServerEnv } from "@/lib/openai/env";
+import { getServerEnv, type ServerEnv } from "@/lib/openai/env";
 import { fastReasoningOptions } from "@/lib/openai/model-options";
+import { extractQuestionDecision } from "@/lib/openai/partial-json";
+import { encodeSse } from "@/lib/openai/sse";
 import {
   QUESTION_CLASSIFIER_INSTRUCTIONS,
   buildQuestionClassifierInput,
@@ -12,6 +13,7 @@ import {
 import { jsonError, toPublicError } from "@/lib/privacy/logging";
 import {
   classifyQuestionRequestSchema,
+  type ClassifyQuestionRequest,
   questionClassificationSchema,
 } from "@/lib/schemas/interview";
 import { mockClassifyQuestion } from "@/lib/test/mock-openai";
@@ -23,10 +25,100 @@ import {
   reserveAiTokens,
   settleAiTokens,
   TokenBalanceError,
+  type TokenReservation,
 } from "@/lib/tokens/service";
 import { extractOpenAIUsage } from "@/lib/tokens/usage";
 
 export const dynamic = "force-dynamic";
+
+function classifierRequest(env: ServerEnv, body: ClassifyQuestionRequest) {
+  return {
+    model: env.CLASSIFIER_MODEL,
+    instructions: QUESTION_CLASSIFIER_INSTRUCTIONS,
+    input: buildQuestionClassifierInput(body),
+    ...fastReasoningOptions(env, env.CLASSIFIER_MODEL),
+    text: {
+      format: zodTextFormat(
+        questionClassificationSchema,
+        "question_classification",
+      ),
+    },
+    store: false,
+  };
+}
+
+/**
+ * 判定を途中経過つきで返す。質問かどうかと質問の文は出力の先頭にあるので、分類や理由が
+ * 出終わるのを待たずに decision として送る（実測で、全体が返るより 0.2〜0.5 秒早い）。
+ * グラスの面接画面は、これを受けた時点で回答案を表示する。
+ */
+function streamClassification(
+  request: Request,
+  env: ServerEnv,
+  body: ClassifyQuestionRequest,
+  reservation: TokenReservation,
+): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (event: string, data: unknown) => {
+        try {
+          controller.enqueue(encodeSse(event, data));
+        } catch {
+          // 受け手が先に切断していたら、送らない。
+        }
+      };
+
+      try {
+        const responseStream = createOpenAIClient().responses.stream(
+          classifierRequest(env, body),
+          { signal: request.signal },
+        );
+        let buffer = "";
+        let decided = false;
+        for await (const event of responseStream) {
+          if (event.type !== "response.output_text.delta") {
+            continue;
+          }
+          buffer += event.delta;
+          if (decided) {
+            continue;
+          }
+          const decision = extractQuestionDecision(buffer);
+          if (decision) {
+            decided = true;
+            send("decision", decision);
+          }
+        }
+
+        const finalResponse = await responseStream.finalResponse();
+        const classification =
+          finalResponse.output_parsed ??
+          questionClassificationSchema.parse(JSON.parse(buffer));
+        await settleAiTokens(reservation, extractOpenAIUsage(finalResponse));
+        send("done", classification);
+      } catch (error) {
+        await releaseAiTokenReservation(reservation, "stream_failed").catch(
+          () => undefined,
+        );
+        send("error", { error: toPublicError(error) });
+      } finally {
+        try {
+          controller.close();
+        } catch {
+          // すでに閉じている。
+        }
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Cache-Control": "no-store",
+      "Content-Type": "text/event-stream; charset=utf-8",
+      Connection: "keep-alive",
+    },
+  });
+}
 
 export async function POST(request: Request): Promise<Response> {
   const auth = await requireApiUser();
@@ -48,7 +140,7 @@ export async function POST(request: Request): Promise<Response> {
       requestId,
       operationId,
       feature: "classify-question",
-      provider: env.TEXT_PROVIDER,
+      provider: env.AI_PROVIDER,
       model: env.CLASSIFIER_MODEL,
       estimatedAmount: adjustTextReservationForModel(
         env.CLASSIFIER_MODEL,
@@ -64,35 +156,16 @@ export async function POST(request: Request): Promise<Response> {
       return Response.json(mockClassifyQuestion(body));
     }
 
+    // 受け手が text/event-stream を求めたときだけ、途中経過つきで返す。
+    if ((request.headers.get("accept") ?? "").includes("text/event-stream")) {
+      return streamClassification(request, env, body, reservation);
+    }
+
     try {
-      const response =
-        env.TEXT_PROVIDER === "mercury"
-          ? await generateMercuryStructured({
-              env,
-              model: env.CLASSIFIER_MODEL,
-              instructions: QUESTION_CLASSIFIER_INSTRUCTIONS,
-              input: buildQuestionClassifierInput(body),
-              schema: questionClassificationSchema,
-              name: "question_classification",
-              speed: "fast",
-              signal: request.signal,
-            })
-          : await createOpenAIClient().responses.parse(
-              {
-                model: env.CLASSIFIER_MODEL,
-                instructions: QUESTION_CLASSIFIER_INSTRUCTIONS,
-                input: buildQuestionClassifierInput(body),
-                ...fastReasoningOptions(env, env.CLASSIFIER_MODEL),
-                text: {
-                  format: zodTextFormat(
-                    questionClassificationSchema,
-                    "question_classification",
-                  ),
-                },
-                store: false,
-              },
-              { signal: request.signal },
-            );
+      const response = await createOpenAIClient().responses.parse(
+        classifierRequest(env, body),
+        { signal: request.signal },
+      );
 
       if (!response.output_parsed) {
         await releaseAiTokenReservation(reservation, "parse_failed");
