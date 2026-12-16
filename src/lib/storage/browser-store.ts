@@ -27,6 +27,7 @@ export const defaultStorage: AppStorage = {
   history: [],
   groupDiscussionSessions: [],
   learning: null,
+  learnings: [],
   privacy: {
     saveHistoryByDefault: false,
   },
@@ -235,7 +236,23 @@ export function setActiveCompany(
     activeCompanyId && !storage.selectedCompanyIds.includes(activeCompanyId)
       ? [...storage.selectedCompanyIds, activeCompanyId]
       : storage.selectedCompanyIds;
-  return { ...storage, activeCompanyId, selectedCompanyIds };
+  // 会社を切り替えたら、その会社で以前に作った面接前学習を呼び戻す。
+  const learnings = archiveLearning(storage.learnings, storage.learning);
+  const preferredLanguage = storage.learning?.language ?? "ja";
+  const companyLearnings = activeCompanyId
+    ? learnings.filter((item) => item.companyId === activeCompanyId)
+    : [];
+  const learning =
+    companyLearnings.find((item) => item.language === preferredLanguage) ??
+    companyLearnings[0] ??
+    storage.learning;
+  return {
+    ...storage,
+    activeCompanyId,
+    selectedCompanyIds,
+    learning,
+    learnings,
+  };
 }
 
 export function setSelectedCompanies(
@@ -380,9 +397,130 @@ export function deleteGroupDiscussionSession(
   };
 }
 
+function isSameLearningSlot(
+  left: PreInterviewLearning,
+  right: PreInterviewLearning,
+): boolean {
+  return left.companyId === right.companyId && left.language === right.language;
+}
+
+/** 会社と言語の組ごとに 1 件だけ持つ。会社に紐づかない学習は保存しない。 */
+function upsertLearning(
+  learnings: PreInterviewLearning[],
+  learning: PreInterviewLearning,
+): PreInterviewLearning[] {
+  if (!learning.companyId) {
+    return learnings;
+  }
+  return [
+    ...learnings.filter((item) => !isSameLearningSlot(item, learning)),
+    learning,
+  ];
+}
+
+/** 以前の形式（learning が 1 件だけ）のデータを、会社ごとの一覧に取り込む。 */
+function archiveLearning(
+  learnings: PreInterviewLearning[],
+  learning: PreInterviewLearning | null,
+): PreInterviewLearning[] {
+  if (
+    !learning?.companyId ||
+    learnings.some((item) => isSameLearningSlot(item, learning))
+  ) {
+    return learnings;
+  }
+  return [...learnings, learning];
+}
+
+export function findLearning(
+  storage: AppStorage,
+  companyId: string | null,
+  language: PreInterviewLearning["language"] = "ja",
+): PreInterviewLearning | null {
+  if (!companyId) {
+    return null;
+  }
+  const matches = (item: PreInterviewLearning) =>
+    item.companyId === companyId && item.language === language;
+  return (
+    storage.learnings.find(matches) ??
+    (storage.learning && matches(storage.learning) ? storage.learning : null)
+  );
+}
+
 export function saveLearning(
   storage: AppStorage,
   learning: PreInterviewLearning,
 ): AppStorage {
-  return { ...storage, learning };
+  return {
+    ...storage,
+    learning,
+    learnings: upsertLearning(
+      archiveLearning(storage.learnings, storage.learning),
+      learning,
+    ),
+  };
+}
+
+/**
+ * 面接前学習を消す。会社（と言語）を指定すると、その会社の学習を消す。指定がなければ、
+ * いま使っている学習を消す。
+ */
+export function clearLearning(
+  storage: AppStorage,
+  companyId?: string | null,
+  language: PreInterviewLearning["language"] = "ja",
+): AppStorage {
+  const target = companyId ? { companyId, language } : storage.learning;
+  if (!target) {
+    return { ...storage, learning: null };
+  }
+  const matches = (item: PreInterviewLearning) =>
+    item.companyId === target.companyId && item.language === target.language;
+  return {
+    ...storage,
+    learning:
+      storage.learning && matches(storage.learning) ? null : storage.learning,
+    learnings: storage.learnings.filter((item) => !matches(item)),
+  };
+}
+
+/**
+ * 面接前学習が、会社スロットのいまの内容から作ったものか。学習のあとに会社スロットを
+ * 書き換えていたら（同じスロットに別の会社を調べ直したなど）、古い内容の学習なので使わない。
+ */
+export function isLearningUpToDate(
+  learning: PreInterviewLearning,
+  company: CompanyProfile | null,
+): boolean {
+  if (!company) {
+    return true;
+  }
+  const learnedAt = Date.parse(learning.learnedAt);
+  const updatedAt = Date.parse(company.updatedAt);
+  if (Number.isNaN(learnedAt) || Number.isNaN(updatedAt)) {
+    return true;
+  }
+  return learnedAt >= updatedAt;
+}
+
+/** 会社の面接前学習のうち、会社スロットのいまの内容から作ったもの。 */
+export function findCurrentLearning(
+  storage: AppStorage,
+  company: CompanyProfile | null,
+  language: PreInterviewLearning["language"] = "ja",
+): PreInterviewLearning | null {
+  const learning = findLearning(storage, company?.id ?? null, language);
+  return learning && isLearningUpToDate(learning, company) ? learning : null;
+}
+
+export function removeCompanyLearnings(
+  storage: AppStorage,
+  companyId: string,
+): Pick<AppStorage, "learning" | "learnings"> {
+  return {
+    learning:
+      storage.learning?.companyId === companyId ? null : storage.learning,
+    learnings: storage.learnings.filter((item) => item.companyId !== companyId),
+  };
 }

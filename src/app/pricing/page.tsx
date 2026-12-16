@@ -3,6 +3,7 @@ import { AppShell } from "@/components/layout/AppShell";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { getCurrentUser } from "@/lib/auth/server";
 import { billingPlans, formatJpy } from "@/lib/billing/plans";
+import { isUnlimitedUsage } from "@/lib/tokens/usage-mode";
 import Link from "next/link";
 
 export const dynamic = "force-dynamic";
@@ -10,6 +11,25 @@ export const dynamic = "force-dynamic";
 export default async function PricingPage() {
   const user = await getCurrentUser();
   const isLoggedIn = Boolean(user);
+
+  if (isUnlimitedUsage()) {
+    return (
+      <AppShell>
+        <PageHeader title="課金" />
+        <div className="rounded-[26px] bg-white p-5 shadow-sm ring-1 ring-black/[0.06]">
+          <p className="text-sm font-semibold leading-6 text-[#1d1d1f]">
+            現在は使い放題です。トークンの購入は不要です。
+          </p>
+          <Link
+            href="/"
+            className="mt-4 inline-flex h-11 items-center rounded-full bg-[#1d1d1f] px-5 text-sm font-semibold text-white"
+          >
+            ホームへ戻る
+          </Link>
+        </div>
+      </AppShell>
+    );
+  }
 
   return (
     <AppShell>

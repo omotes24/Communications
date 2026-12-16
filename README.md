@@ -1,4 +1,4 @@
-# Yell for You 1.3
+# Yell for You 1.5
 
 日本語面接の準備、企業理解、リアルタイム文字起こし、質問判定、回答案作成を支援するWebアプリです。
 
@@ -28,9 +28,11 @@
 
 - 経営管理情報へアクセスできるのは単一オーナーだけです。`ADMIN_USER_IDS` には
   オーナーのSupabase Auth UUIDを1件だけ指定し、サーバーはUUIDとオーナーメールの
-  両方が一致した場合だけ許可します。複数値、旧 `ADMIN_EMAILS`、開発用バイパスは
-  すべて拒否します。
-- 共同編集者にはGitHubの作業ブランチ・PR作成権限だけを付与します。本番Vercel、
+  両方がSupabase認証済みセッションで一致した場合だけ許可します。複数値、旧
+  `ADMIN_EMAILS`、テスト認証、開発用バイパスはすべて拒否します。非オーナーには
+  固定文言 `XYZキーが必要です。` を表示しますが、XYZという認証キーや入力経路は
+  存在しません。
+- 共同編集者にはGitHubの作業ブランチ・PR作成権限だけを付与します。本番Cloudflare、
   本番Supabase、Stripe、OpenAI、本番環境変数への権限は付与しません。詳しい手順は
   [`docs/admin-dashboard.md`](docs/admin-dashboard.md) を参照してください。
 - データはSupabaseの `token_wallets` / `token_ledger` / `ai_usage_events` /
@@ -39,7 +41,8 @@
   タブ単位のランダムIDをサーバーでHMAC/SHA-256化し、IP、User-Agent、
   参照元URL、クエリ文字列、氏名、メール、入力内容は保存しません。
   生のページビューは90日で削除し、`/admin` 以下は集計しません。
-- ローカル開発でも管理ダッシュボードの認可は緩和されません。
+- ローカル開発でも管理ダッシュボードの認可は緩和されません。管理HTML・API・CSVは
+  private/no-storeで、匿名化HMACが32バイト未満なら管理統計をfail-closedします。
 
 ## セットアップ
 
@@ -57,7 +60,7 @@ npm run dev
 
 ```env
 AI_PROVIDER=openai
-NEXT_PUBLIC_APP_NAME=Yell for You 1.3
+NEXT_PUBLIC_APP_NAME=Yell for You 1.5
 NEXT_PUBLIC_SITE_URL=
 OPENAI_API_KEY=
 
@@ -89,9 +92,20 @@ CRON_SECRET=
 
 STRIPE_SECRET_KEY=
 STRIPE_WEBHOOK_SECRET=
+
+# 問い合わせメールを有効にする場合だけ設定
+RESEND_API_KEY=
+HELP_CONTACT_FROM_EMAIL=
+HELP_CONTACT_TO_EMAIL=
 ```
 
-`NEXT_PUBLIC_APP_NAME` と `NEXT_PUBLIC_SITE_URL` はビルド時に反映されます。Vercelで変更した場合は再デプロイが必要です。Productionでは `NEXT_PUBLIC_SITE_URL=https://communications-umber.vercel.app` を設定します。
+`NEXT_PUBLIC_APP_NAME` と `NEXT_PUBLIC_SITE_URL` はビルド時に反映されます。Cloudflare
+Workers BuildsではBuild Variablesにも登録し、変更後に再デプロイします。Productionは
+`NEXT_PUBLIC_SITE_URL=https://www.yell-for-you.jp` です。
+
+既定は使い放題で、アプリ内トークンは使いません（残高の確認・引き落とし・購入の導線を出さず、
+利用の記録だけを残します）。トークン制に戻すときだけ `NEXT_PUBLIC_UNLIMITED_USAGE=false` を
+設定し、ビルドし直します。
 
 ## Supabase
 
@@ -99,11 +113,11 @@ Supabase Auth、RLS付きPostgres、アプリ内トークン台帳を使いま�
 
 AuthのURL設定:
 
-- Site URL: `https://communications-umber.vercel.app`
+- Site URL: `https://www.yell-for-you.jp`
 - Redirect URLs:
-  - `https://communications-umber.vercel.app/auth/confirm`
-  - `https://communications-umber.vercel.app/auth/callback`
-  - `https://communications-umber.vercel.app/auth/reset-password`
+  - `https://www.yell-for-you.jp/auth/confirm`
+  - `https://www.yell-for-you.jp/auth/callback`
+  - `https://www.yell-for-you.jp/auth/reset-password`
   - `http://localhost:3000/auth/confirm`
   - `http://localhost:3000/auth/callback`
   - `http://localhost:3000/auth/reset-password`
@@ -193,7 +207,7 @@ OpenAIへ送信される情報:
 未実装:
 
 - Production DBへの `company_research_jobs` / `company_research_reports` / `company_research_audits` migration適用
-- Vercel Route Handlerを長時間待たせない永続background polling worker
+- Route Handlerを長時間待たせない永続background polling worker
 - 2〜5社の比較表生成API
 - 経験カード生成、一貫性チェック、選考改善分析
 
@@ -252,29 +266,39 @@ OpenAIへ送信される情報:
 - 参加者別評価
 - 過去セッション比較と弱点トレンド
 
-## Vercelデプロイ
+## Cloudflare Workersデプロイ
 
-PreviewとProductionで環境変数を分けます。
+Next.jsはCloudflare Workers上でOpenNextアダプターを使って実行します。Stagingと
+ProductionはWorker、Supabase、Stripe、APIキーを分離します。
 
-- Vercel Preview -> Supabase Staging / Stripe test mode
-- Vercel Production -> Supabase Production / Stripe live mode
+- Cloudflare Staging Worker -> Supabase Staging / Stripe test mode
+- Cloudflare Production Worker -> Supabase Production / Stripe live mode
 
-反映の流れ:
+本番相当のworkerdプレビュー:
 
 ```bash
-git push origin <branch>
+npm run preview
 ```
 
-Previewで確認後、Productionへ反映します。Production migration適用やProduction deployは、明示的に許可された場合だけ行います。
+Cloudflare Productionへ反映:
 
-## Vercel Cron
+```bash
+npm run deploy:production
+```
 
-期限切れtoken予約の解放は以下で実行します。
+先にStaging Workerで検証します。Staging設定の作り方と本番切替手順は
+[`docs/cloudflare-deployment.md`](docs/cloudflare-deployment.md) を参照してください。
 
-- Production: Vercel Cron
-- Staging Preview: CLIまたは保護された管理APIから手動実行
+APIキー、Service Role、Stripe、Cron、管理者設定はWorker Secretsへ保存し、ソースや
+`wrangler.jsonc` へ書きません。`NEXT_PUBLIC_*` はNext.jsのビルド時にも必要なため、
+Workers BuildsのBuild Variablesにも登録します。Production WorkerとCloudflare
+アカウントはオーナーだけが管理します。
 
-Vercel Cronの認証は `CRON_SECRET` を使います。Vercelは `Authorization: Bearer <CRON_SECRET>` を送信します。Route Handlerはsecret未設定時にfail closedします。
+## Cloudflare Cron Trigger
+
+期限切れtoken予約は、`cloudflare-worker.ts` のScheduled Handlerを5分ごとに実行して
+解放します。HandlerはWorker内部で既存Route Handlerを呼び、`CRON_SECRET` がない場合は
+fail closedします。
 
 ## Google Meetタブ音声
 
@@ -282,7 +306,7 @@ Google Meetの相手側音声を拾う場合は、SafariではなくChromeまた
 
 1. ChromeでGoogle Meetを開き、面接ルームに入ります。
 2. 同じChromeの別タブで `http://127.0.0.1:3000/support` を開きます。
-3. Yell for You 1.3の面接画面で「タブ・画面音声を共有」を押します。
+3. Yell for You 1.5の面接画面で「タブ・画面音声を共有」を押します。
 4. Chromeの共有ダイアログで「Chromeタブ」を選び、`meet.google.com` のタブを選択します。
 5. 「タブの音声も共有」または「Share tab audio」が有効になっていることを確認して共有します。
 

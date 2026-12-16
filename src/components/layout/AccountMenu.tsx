@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
+import { isUnlimitedUsage } from "@/lib/tokens/usage-mode";
 import { cn } from "@/lib/utils";
 
 type AccountState =
@@ -58,6 +59,18 @@ export function AccountMenu({ tone = "light" }: { tone?: "light" | "dark" }) {
     }
 
     const fallbackEmail = user.email ?? null;
+    if (isUnlimitedUsage()) {
+      // 使い放題のときは残高を出さないので、取りに行かない。
+      setState({
+        status: "authenticated",
+        email: fallbackEmail,
+        availableBalance: null,
+        reservedBalance: null,
+        walletStatus: "ready",
+      });
+      return;
+    }
+
     setState({
       status: "authenticated",
       email: fallbackEmail,
@@ -73,15 +86,16 @@ export function AccountMenu({ tone = "light" }: { tone?: "light" | "dark" }) {
       if (!response.ok) {
         throw new Error("account_summary_unavailable");
       }
+      // wallet は、サーバーが使い放題のときは null。
       const data = (await response.json()) as {
         email: string | null;
-        wallet: { available_balance: number; reserved_balance: number };
+        wallet: { available_balance: number; reserved_balance: number } | null;
       };
       setState({
         status: "authenticated",
         email: data.email ?? fallbackEmail,
-        availableBalance: data.wallet.available_balance,
-        reservedBalance: data.wallet.reserved_balance,
+        availableBalance: data.wallet?.available_balance ?? null,
+        reservedBalance: data.wallet?.reserved_balance ?? null,
         walletStatus: "ready",
       });
     } catch {
@@ -149,9 +163,21 @@ export function AccountMenu({ tone = "light" }: { tone?: "light" | "dark" }) {
     }
   }
 
+  // 使い放題のときは、残高と購入の導線を出さない。
+  const unlimited = isUnlimitedUsage();
+
   return (
     <div ref={rootRef} className="relative flex items-center gap-2">
-      {state.status === "authenticated" &&
+      {unlimited && state.status === "authenticated" ? (
+        <Link
+          href="/account/usage"
+          className="hidden rounded-full bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--accent)] sm:inline-flex"
+        >
+          使い放題
+        </Link>
+      ) : null}
+      {!unlimited &&
+      state.status === "authenticated" &&
       state.walletStatus === "ready" &&
       state.availableBalance !== null ? (
         <Link
@@ -191,7 +217,7 @@ export function AccountMenu({ tone = "light" }: { tone?: "light" | "dark" }) {
                 <p className="truncate px-3 pb-2 text-xs font-semibold text-[#6e6e73]">
                   {state.email ?? "Account"}
                 </p>
-                {state.walletStatus === "unavailable" ? (
+                {!unlimited && state.walletStatus === "unavailable" ? (
                   <p className="mb-2 rounded-xl bg-amber-50 px-3 py-2 text-xs font-semibold leading-5 text-amber-800">
                     トークン残高の取得に失敗しました。ログイン状態は有効です。
                   </p>
@@ -211,16 +237,18 @@ export function AccountMenu({ tone = "light" }: { tone?: "light" | "dark" }) {
                     className="flex items-center gap-2 rounded-xl px-3 py-2.5 hover:bg-[#f5f5f7]"
                   >
                     <History className="h-4 w-4" aria-hidden />
-                    トークン利用
+                    {unlimited ? "利用履歴" : "トークン利用"}
                   </Link>
-                  <Link
-                    href="/pricing"
-                    onClick={() => setOpen(false)}
-                    className="flex items-center gap-2 rounded-xl px-3 py-2.5 hover:bg-[#f5f5f7]"
-                  >
-                    <CreditCard className="h-4 w-4" aria-hidden />
-                    トークン購入
-                  </Link>
+                  {unlimited ? null : (
+                    <Link
+                      href="/pricing"
+                      onClick={() => setOpen(false)}
+                      className="flex items-center gap-2 rounded-xl px-3 py-2.5 hover:bg-[#f5f5f7]"
+                    >
+                      <CreditCard className="h-4 w-4" aria-hidden />
+                      トークン購入
+                    </Link>
+                  )}
                   <Link
                     href="/account/privacy"
                     onClick={() => setOpen(false)}
@@ -257,14 +285,16 @@ export function AccountMenu({ tone = "light" }: { tone?: "light" | "dark" }) {
                   <UserPlus className="h-4 w-4" aria-hidden />
                   新規登録
                 </Link>
-                <Link
-                  href="/pricing"
-                  onClick={() => setOpen(false)}
-                  className="flex items-center gap-2 rounded-xl px-3 py-2.5 hover:bg-[#f5f5f7]"
-                >
-                  <CreditCard className="h-4 w-4" aria-hidden />
-                  料金・トークン
-                </Link>
+                {unlimited ? null : (
+                  <Link
+                    href="/pricing"
+                    onClick={() => setOpen(false)}
+                    className="flex items-center gap-2 rounded-xl px-3 py-2.5 hover:bg-[#f5f5f7]"
+                  >
+                    <CreditCard className="h-4 w-4" aria-hidden />
+                    料金・トークン
+                  </Link>
+                )}
               </div>
             )}
           </div>

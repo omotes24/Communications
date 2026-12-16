@@ -7,7 +7,7 @@ export default function PrivacyPage() {
     <AppShell>
       <PageHeader
         title="データの取り扱い"
-        description="Yell for You 1.3で扱うデータの説明です。"
+        description="Yell for You 1.5で扱うデータの説明です。"
       />
       <article className="grid gap-5 rounded-[28px] bg-white p-6 text-sm font-medium leading-7 text-[#424245] shadow-sm ring-1 ring-black/[0.06]">
         <section>
@@ -29,7 +29,8 @@ export default function PrivacyPage() {
         <section>
           <h2 className="text-xl font-semibold text-[#1d1d1f]">外部送信先</h2>
           <p className="mt-2">
-            認証・DB保存にはSupabase、ホスティングにはVercel、AI処理にはOpenAI、決済にはStripe、認証メールと問い合わせメール送信には設定済みのメール配信事業者を利用します。
+            認証・DB保存にはSupabase、ホスティングにはCloudflare
+            Workers、AI処理にはOpenAI、決済にはStripe、認証メールと問い合わせメール送信には設定済みのメール配信事業者を利用します。
           </p>
         </section>
         <section>

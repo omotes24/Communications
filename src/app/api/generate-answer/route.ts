@@ -3,6 +3,10 @@ import { zodTextFormat } from "openai/helpers/zod";
 import { requireApiUser } from "@/lib/auth/server";
 import { createOpenAIClient } from "@/lib/openai/client";
 import { getServerEnv } from "@/lib/openai/env";
+import {
+  answerServiceTierOptions,
+  fastReasoningOptions,
+} from "@/lib/openai/model-options";
 import { extractPartialAnswer } from "@/lib/openai/partial-json";
 import { encodeSse } from "@/lib/openai/sse";
 import {
@@ -13,6 +17,7 @@ import { toPublicError } from "@/lib/privacy/logging";
 import {
   type AnswerModelMode,
   answerDraftSchema,
+  answerFirstDraftSchema,
   generateAnswerRequestSchema,
   type GenerateAnswerRequest,
   validateAnswerLength,
@@ -38,10 +43,7 @@ function resolveAnswerModel(
   if (mode !== "fermi") {
     return env.FAST_ANSWER_MODEL;
   }
-  if (env.AI_PROVIDER === "groq") {
-    return env.ANSWER_MODEL;
-  }
-  return env.RESEARCH_MODEL;
+  return env.AI_PROVIDER === "groq" ? env.ANSWER_MODEL : env.RESEARCH_MODEL;
 }
 
 function estimateReservedAnswerTokens(
@@ -95,7 +97,18 @@ export async function POST(request: Request): Promise<Response> {
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const send = (event: string, data: unknown) => {
-        controller.enqueue(encodeSse(event, data));
+        try {
+          controller.enqueue(encodeSse(event, data));
+        } catch {
+          // 受け手が先に切断していたら、送らない。
+        }
+      };
+      const close = () => {
+        try {
+          controller.close();
+        } catch {
+          // すでに閉じている。
+        }
       };
 
       try {
@@ -114,23 +127,25 @@ export async function POST(request: Request): Promise<Response> {
             draft,
             length: validateAnswerLength(draft.answer, body.answerLengthTarget),
           });
-          controller.close();
+          close();
           return;
         }
 
+        // 項目の中身は同じで、書く順番だけを選ぶ。
+        const draftSchema =
+          body.draftOrder === "answer-first"
+            ? answerFirstDraftSchema
+            : answerDraftSchema;
         const client = createOpenAIClient();
         const responseStream = client.responses.stream(
           {
             model,
             instructions: buildAnswerInstructions(body.answerLanguage),
             input: buildAnswerInput(body),
-            ...(env.AI_PROVIDER === "openai" &&
-            !env.OPENAI_BASE_URL &&
-            model === "gpt-5.6-luna"
-              ? { reasoning: { effort: "none" as const } }
-              : {}),
+            ...fastReasoningOptions(env, model),
+            ...answerServiceTierOptions(env),
             text: {
-              format: zodTextFormat(answerDraftSchema, "answer_draft"),
+              format: zodTextFormat(draftSchema, "answer_draft"),
               ...(env.AI_PROVIDER === "openai"
                 ? { verbosity: "low" as const }
                 : {}),
@@ -157,11 +172,13 @@ export async function POST(request: Request): Promise<Response> {
           draft,
           length: validateAnswerLength(draft.answer, body.answerLengthTarget),
         });
-        controller.close();
+        close();
       } catch (error) {
-        await releaseAiTokenReservation(reservation, "stream_failed");
+        await releaseAiTokenReservation(reservation, "stream_failed").catch(
+          () => undefined,
+        );
         send("error", { error: toPublicError(error) });
-        controller.close();
+        close();
       }
     },
   });

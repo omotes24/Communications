@@ -140,6 +140,7 @@ export function SupportScreen({
   const [latestTranscript, setLatestTranscript] = useState<{
     id: string;
     text: string;
+    heardContext?: string;
     createdAt: string;
   } | null>(null);
   const [transcriptItems, setTranscriptItems] = useState<TranscriptItem[]>([]);
@@ -166,10 +167,11 @@ export function SupportScreen({
     };
   }, []);
 
-  function confirmQuestion(text: string) {
+  function confirmQuestion(text: string, heardContext?: string) {
     setLatestTranscript({
       id: crypto.randomUUID(),
       text,
+      heardContext,
       createdAt: new Date().toISOString(),
     });
   }
@@ -181,11 +183,6 @@ export function SupportScreen({
     >
       <PageHeader
         title={isEnglish ? "英語面接" : "面接"}
-        description={
-          isEnglish
-            ? "英語での質問をリアルタイム音声で受け取り、AIがその場で回答案を生成します。"
-            : "面接官の質問をリアルタイム音声で受け取り、AIがその場で回答案を生成します。"
-        }
         tone={tone}
         compact={compact}
         dense
@@ -221,6 +218,7 @@ export function SupportScreen({
         <AnswerWorkbench
           mode="support"
           initialQuestion={latestTranscript?.text ?? ""}
+          initialHeardContext={latestTranscript?.heardContext}
           autoSource={latestTranscript ? "remote-audio" : "manual"}
           autoGenerate={Boolean(latestTranscript)}
           autoRunId={latestTranscript?.id}
@@ -243,10 +241,7 @@ export function SupportScreen({
           tone={tone}
           compact={compact}
         />
-        <div
-          aria-hidden="true"
-          className={compact ? "h-[30vh]" : "h-[22vh]"}
-        />
+        <div aria-hidden="true" className={compact ? "h-[30vh]" : "h-[22vh]"} />
       </div>
     </section>
   );

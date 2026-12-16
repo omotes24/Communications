@@ -35,17 +35,18 @@ describe("server env", () => {
     const env = getServerEnv();
 
     expect(env.AI_PROVIDER).toBe("openai");
-    expect(env.CLASSIFIER_MODEL).toBe("gpt-5.4-nano");
-    expect(env.FAST_ANSWER_MODEL).toBe("gpt-5.6-luna");
-    expect(env.RESEARCH_MODEL).toBe("gpt-5.6-terra");
-    expect(env.COMPANY_RESEARCH_MODEL).toBe("gpt-5.6-sol");
-    expect(env.INTERVIEW_LEARNING_MODEL).toBe("gpt-5.6-sol");
-    expect(env.QUESTION_SOLVER_MODEL).toBe("gpt-5.6-terra");
-    expect(env.GROUP_DISCUSSION_MODEL).toBe("gpt-5.6-terra");
+    expect(env.CLASSIFIER_MODEL).toBe("gpt-6-luna");
+    expect(env.FAST_ANSWER_MODEL).toBe("gpt-6-luna");
+    expect(env.OPENAI_ANSWER_SERVICE_TIER).toBe("fast");
+    expect(env.RESEARCH_MODEL).toBe("gpt-6.1-terra");
+    expect(env.COMPANY_RESEARCH_MODEL).toBe("gpt-6.2-sol");
+    expect(env.INTERVIEW_LEARNING_MODEL).toBe("gpt-6.2-sol");
+    expect(env.QUESTION_SOLVER_MODEL).toBe("gpt-6.1-terra");
+    expect(env.GROUP_DISCUSSION_MODEL).toBe("gpt-6.1-terra");
     expect(env.OPENAI_TRANSCRIPTION_DELAY).toBe("high");
     expect(env.OPENAI_AUDIO_NOISE_REDUCTION).toBe("far_field");
-    expect(env.COMPANY_INTELLIGENCE_DEEP_RESEARCH_MODEL).toBe("gpt-5.6-terra");
-    expect(env.COMPANY_INTELLIGENCE_SYNTHESIS_MODEL).toBe("gpt-5.6-terra");
+    expect(env.COMPANY_INTELLIGENCE_DEEP_RESEARCH_MODEL).toBe("gpt-6.1-terra");
+    expect(env.COMPANY_INTELLIGENCE_SYNTHESIS_MODEL).toBe("gpt-6.1-terra");
   });
 
   it("reads realtime transcription tuning from environment variables", () => {
@@ -78,7 +79,7 @@ describe("server env", () => {
 
     expect(env.COMPANY_RESEARCH_MODEL).toBe("company-test-model");
     expect(env.INTERVIEW_LEARNING_MODEL).toBe("learning-test-model");
-    expect(env.RESEARCH_MODEL).toBe("gpt-5.6-terra");
+    expect(env.RESEARCH_MODEL).toBe("gpt-6.1-terra");
   });
 
   it("avoids gated deep research models for company intelligence", () => {

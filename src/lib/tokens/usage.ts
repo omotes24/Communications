@@ -45,6 +45,32 @@ const modelSpecificFallbackRates: Array<{
   cachedInputTokenMultiplier: number;
   outputTokenMultiplier: number;
 }> = [
+  // GPT-6（OpenAI の標準料金 × 0.12。gpt-6-luna と gpt-6.1-terra は、回答案で使う
+  // Fast モードの料金（標準の 2 倍）で数える）。
+  {
+    model: "gpt-6-luna",
+    inputTokenMultiplier: 0.024,
+    cachedInputTokenMultiplier: 0.0024,
+    outputTokenMultiplier: 0.12,
+  },
+  {
+    model: "gpt-6.1-terra",
+    inputTokenMultiplier: 0.24,
+    cachedInputTokenMultiplier: 0.012,
+    outputTokenMultiplier: 1.2,
+  },
+  {
+    model: "gpt-6.2-sol",
+    inputTokenMultiplier: 0.24,
+    cachedInputTokenMultiplier: 0.012,
+    outputTokenMultiplier: 1.2,
+  },
+  {
+    model: "gpt-6.3-astra",
+    inputTokenMultiplier: 0.96,
+    cachedInputTokenMultiplier: 0.048,
+    outputTokenMultiplier: 4.8,
+  },
   {
     model: "gpt-5.6-luna",
     inputTokenMultiplier: 0.12,
@@ -142,23 +168,27 @@ export function extractOpenAIUsage(value: unknown): UsageParts {
   }
 
   const record = usage as Record<string, unknown>;
-  const inputDetails =
-    typeof record.input_tokens_details === "object" &&
-    record.input_tokens_details !== null
-      ? (record.input_tokens_details as Record<string, unknown>)
-      : {};
-  const outputDetails =
-    typeof record.output_tokens_details === "object" &&
-    record.output_tokens_details !== null
-      ? (record.output_tokens_details as Record<string, unknown>)
-      : {};
+  // Responses API は input_tokens / output_tokens、Chat Completions
+  // （OPENAI_BASE_URL で指す OpenAI 互換 API）は prompt_tokens / completion_tokens を返す。
+  const inputDetails = toRecord(
+    record.input_tokens_details ?? record.prompt_tokens_details,
+  );
+  const outputDetails = toRecord(
+    record.output_tokens_details ?? record.completion_tokens_details,
+  );
 
   return {
-    inputTokens: toNumber(record.input_tokens),
+    inputTokens: toNumber(record.input_tokens ?? record.prompt_tokens),
     cachedInputTokens: toNumber(inputDetails.cached_tokens),
-    outputTokens: toNumber(record.output_tokens),
+    outputTokens: toNumber(record.output_tokens ?? record.completion_tokens),
     reasoningTokens: toNumber(outputDetails.reasoning_tokens),
   };
+}
+
+function toRecord(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : {};
 }
 
 function toNumber(value: unknown): number {

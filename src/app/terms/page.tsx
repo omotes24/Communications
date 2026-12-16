@@ -6,7 +6,7 @@ export default function TermsPage() {
     <AppShell>
       <PageHeader
         title="規約"
-        description="Yell for You 1.3の利用に関する規約です。"
+        description="Yell for You 1.5の利用に関する規約です。"
       />
       <article className="grid gap-5 rounded-[28px] bg-white p-6 text-sm font-medium leading-7 text-[#424245] shadow-sm ring-1 ring-black/[0.06]">
         <section>
@@ -50,7 +50,8 @@ export default function TermsPage() {
             音声は文字起こし処理のためOpenAIへ送信されます。本サービスは音声ファイルそのものを永続保存しません。文字起こし結果は画面表示と質問判定に使われ、ユーザーが履歴保存した場合に限り関連する質問・回答がSupabaseへ保存されます。
           </p>
           <p className="mt-2">
-            認証・DB保存にはSupabase、ホスティングにはVercel、AI処理にはOpenAI、決済にはStripe、認証メールと問い合わせメール送信には設定済みのメール配信事業者を利用します。
+            認証・DB保存にはSupabase、ホスティングにはCloudflare
+            Workers、AI処理にはOpenAI、決済にはStripe、認証メールと問い合わせメール送信には設定済みのメール配信事業者を利用します。
           </p>
         </section>
         <section>

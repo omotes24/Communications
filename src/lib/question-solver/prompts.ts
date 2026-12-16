@@ -157,7 +157,7 @@ export function createMockSolvedQuestion(body: SolveQuestionRequest) {
     explanation:
       body.mode === "hint"
         ? "このモードでは答えを直接出しすぎず、どこに注目すべきかを示します。"
-        : "モック回答です。実APIではGPT-5.6 Terraが問題文・本文・選択肢をもとに解答と解説を返します。",
+        : "モック回答です。実APIではGPT-6.1 Terraが問題文・本文・選択肢をもとに解答と解説を返します。",
     steps: [
       {
         title: "条件整理",

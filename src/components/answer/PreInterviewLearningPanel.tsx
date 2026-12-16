@@ -3,6 +3,8 @@
 import { useState } from "react";
 import { Brain, Building2, CheckCircle2, Loader2, X } from "lucide-react";
 
+import { readApiJson, toClientErrorMessage } from "@/lib/api/read-api-json";
+import { findLearning, isLearningUpToDate } from "@/lib/storage/browser-store";
 import { useAppStorage } from "@/lib/storage/use-app-storage";
 import { cn } from "@/lib/utils";
 
@@ -25,22 +27,27 @@ export function PreInterviewLearningPanel({
   const [status, setStatus] = useState<string | null>(null);
   const companyName = company?.companyName || company?.label || "";
   const isEnglish = learningLanguage === "en";
-  const learningMatchesCompany =
-    Boolean(storage.learning) &&
-    storage.learning?.companyId === (company?.id ?? null) &&
-    storage.learning?.language === learningLanguage;
+  // 会社ごとに保存してある学習のうち、いま選んでいる会社のもの。学習のあとに会社スロットを
+  // 書き換えていたら、古い内容の学習なので使わず、再学習を促す。
+  const learning = findLearning(storage, company?.id ?? null, learningLanguage);
+  const learningOutdated = Boolean(
+    learning && !isLearningUpToDate(learning, company),
+  );
+  const learningMatchesCompany = Boolean(learning) && !learningOutdated;
   const learningStatusLabel = learningMatchesCompany
     ? isEnglish
       ? "英語学習済み"
       : "学習済み"
-    : isEnglish
-      ? "英語未学習"
-      : "未学習";
+    : learningOutdated
+      ? "再学習が必要"
+      : isEnglish
+        ? "英語未学習"
+        : "未学習";
   const learnButtonLabel = loading
     ? isEnglish
       ? "英語で学習中"
       : "学習中"
-    : learningMatchesCompany
+    : learningMatchesCompany || learningOutdated
       ? isEnglish
         ? "英語で再学習"
         : "再学習"
@@ -68,11 +75,10 @@ export function PreInterviewLearningPanel({
           learningLanguage,
         }),
       });
-      if (!response.ok) {
-        const data = (await response.json()) as { error?: string };
-        throw new Error(data.error ?? "面接前学習に失敗しました");
-      }
-      const data = (await response.json()) as {
+      const data = (await readApiJson(
+        response,
+        "面接前学習に失敗しました",
+      )) as {
         brief: string;
         keyPoints: string[];
         caution: string | null;
@@ -89,9 +95,7 @@ export function PreInterviewLearningPanel({
           : "理解しました。以後の回答案にこの理解メモを使います。",
       );
     } catch (error) {
-      setStatus(
-        error instanceof Error ? error.message : "面接前学習に失敗しました",
-      );
+      setStatus(toClientErrorMessage(error, "面接前学習に失敗しました"));
     } finally {
       setLoading(false);
     }
@@ -117,15 +121,18 @@ export function PreInterviewLearningPanel({
           >
             {isEnglish ? "英語面接前に学習" : "面接前に学習"}
           </h2>
-          {!compact && (learningMatchesCompany || companyName) ? (
+          {!compact &&
+          (learningMatchesCompany || learningOutdated || companyName) ? (
             <p className="mt-2 text-sm font-medium leading-6 text-neutral-600">
               {learningMatchesCompany
                 ? isEnglish
                   ? "この会社の英語理解メモを回答案に使います。"
                   : "この会社の理解メモを回答案に使います。"
-                : isEnglish
-                  ? "まだこの会社の英語面接前学習は完了していません。学習開始を押してください。"
-                  : "まだこの会社の面接前学習は完了していません。学習開始を押してください。"}
+                : learningOutdated
+                  ? "学習したあとに会社スロットが書き換えられています。再学習してください。"
+                  : isEnglish
+                    ? "まだこの会社の英語面接前学習は完了していません。学習開始を押してください。"
+                    : "まだこの会社の面接前学習は完了していません。学習開始を押してください。"}
             </p>
           ) : null}
         </div>
@@ -184,10 +191,12 @@ export function PreInterviewLearningPanel({
           )}
           {learnButtonLabel}
         </button>
-        {storage.learning ? (
+        {learning ? (
           <button
             type="button"
-            onClick={actions.clearLearning}
+            onClick={() =>
+              actions.clearLearning(company?.id ?? null, learningLanguage)
+            }
             className={cn(
               "inline-flex items-center justify-center gap-2 bg-[#f5f5f7] text-sm font-semibold text-[#1d1d1f] transition hover:bg-[#e8e8ed]",
               compact
@@ -210,7 +219,7 @@ export function PreInterviewLearningPanel({
           {status}
         </p>
       ) : null}
-      {learningMatchesCompany && storage.learning ? (
+      {learningMatchesCompany && learning ? (
         <div
           className={cn(
             "rounded-2xl bg-[#f5f5f7] text-sm font-medium text-[#424245]",
@@ -219,7 +228,7 @@ export function PreInterviewLearningPanel({
               : "mt-4 p-4 leading-7",
           )}
         >
-          <p>{storage.learning.brief}</p>
+          <p>{learning.brief}</p>
         </div>
       ) : null}
     </section>

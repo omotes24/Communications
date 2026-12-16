@@ -10,6 +10,7 @@ import {
   listLedgerEvents,
   listUsageEvents,
 } from "@/lib/tokens/service";
+import { isUnlimitedUsage } from "@/lib/tokens/usage-mode";
 
 export const dynamic = "force-dynamic";
 
@@ -33,21 +34,33 @@ export default async function UsagePage({
   const user = await requireCurrentUser();
   const params = searchParams ? await searchParams : {};
   const checkoutNotice = await settleCheckoutReturn(params, user.id);
+  const unlimited = isUnlimitedUsage();
+  // 使い放題のときは残高と増減を出さないので、取りに行かない。
   const [wallet, ledger, usage] = await Promise.all([
-    getWalletBalance(user.id),
-    listLedgerEvents(user.id),
+    unlimited ? null : getWalletBalance(user.id),
+    unlimited ? null : listLedgerEvents(user.id),
     listUsageEvents(user.id, 120),
   ]);
   const dailyUsage = buildDailyUsageChart(usage, 14);
-  const recentUsageTotal = dailyUsage.reduce((sum, item) => sum + item.total, 0);
+  const recentUsageTotal = dailyUsage.reduce(
+    (sum, item) => sum + item.total,
+    0,
+  );
   const maxDailyUsage = Math.max(...dailyUsage.map((item) => item.total), 1);
 
   return (
     <AppShell>
-      <PageHeader
-        title="トークン利用"
-        description="アプリ内トークンの残高、累計消費、予約中残高、直近の増減を確認できます。"
-      />
+      {unlimited ? (
+        <PageHeader
+          title="利用履歴"
+          description="現在は使い放題です。トークンの残高は使わず、直近の利用だけを記録しています。"
+        />
+      ) : (
+        <PageHeader
+          title="トークン利用"
+          description="アプリ内トークンの残高、累計消費、予約中残高、直近の増減を確認できます。"
+        />
+      )}
 
       {checkoutNotice ? (
         <div
@@ -61,44 +74,48 @@ export default async function UsagePage({
         </div>
       ) : null}
 
-      <section className="grid gap-5 md:grid-cols-4">
-        <div className="rounded-[26px] bg-white p-5 shadow-sm ring-1 ring-black/[0.06]">
-          <p className="text-xs font-semibold text-[#6e6e73]">利用可能残高</p>
-          <p className="mt-3 text-3xl font-semibold">
-            {wallet.available_balance.toLocaleString()}
-          </p>
-        </div>
-        <div className="rounded-[26px] bg-white p-5 shadow-sm ring-1 ring-black/[0.06]">
-          <p className="text-xs font-semibold text-[#6e6e73]">累計消費</p>
-          <p className="mt-3 text-3xl font-semibold">
-            {wallet.lifetime_consumed.toLocaleString()}
-          </p>
-        </div>
-        <div className="rounded-[26px] bg-white p-5 shadow-sm ring-1 ring-black/[0.06]">
-          <p className="text-xs font-semibold text-[#6e6e73]">予約中残高</p>
-          <p className="mt-3 text-3xl font-semibold">
-            {wallet.reserved_balance.toLocaleString()}
-          </p>
-        </div>
-        <div className="rounded-[26px] bg-white p-5 shadow-sm ring-1 ring-black/[0.06]">
-          <p className="text-xs font-semibold text-[#6e6e73]">購入</p>
-          <Link
-            href="/pricing"
-            className="mt-3 inline-flex h-10 items-center rounded-full bg-[#1d1d1f] px-4 text-sm font-semibold text-white"
-          >
-            トークンを追加
-          </Link>
-        </div>
-      </section>
+      {wallet ? (
+        <section className="grid gap-5 md:grid-cols-4">
+          <div className="rounded-[26px] bg-white p-5 shadow-sm ring-1 ring-black/[0.06]">
+            <p className="text-xs font-semibold text-[#6e6e73]">利用可能残高</p>
+            <p className="mt-3 text-3xl font-semibold">
+              {wallet.available_balance.toLocaleString()}
+            </p>
+          </div>
+          <div className="rounded-[26px] bg-white p-5 shadow-sm ring-1 ring-black/[0.06]">
+            <p className="text-xs font-semibold text-[#6e6e73]">累計消費</p>
+            <p className="mt-3 text-3xl font-semibold">
+              {wallet.lifetime_consumed.toLocaleString()}
+            </p>
+          </div>
+          <div className="rounded-[26px] bg-white p-5 shadow-sm ring-1 ring-black/[0.06]">
+            <p className="text-xs font-semibold text-[#6e6e73]">予約中残高</p>
+            <p className="mt-3 text-3xl font-semibold">
+              {wallet.reserved_balance.toLocaleString()}
+            </p>
+          </div>
+          <div className="rounded-[26px] bg-white p-5 shadow-sm ring-1 ring-black/[0.06]">
+            <p className="text-xs font-semibold text-[#6e6e73]">購入</p>
+            <Link
+              href="/pricing"
+              className="mt-3 inline-flex h-10 items-center rounded-full bg-[#1d1d1f] px-4 text-sm font-semibold text-white"
+            >
+              トークンを追加
+            </Link>
+          </div>
+        </section>
+      ) : null}
 
       <section className="mt-6 rounded-[28px] bg-white p-6 shadow-sm ring-1 ring-black/[0.06]">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <h2 className="text-xl font-semibold tracking-tight">
-              日別トークン消費
+              {unlimited ? "日別のAI利用量" : "日別トークン消費"}
             </h2>
             <p className="mt-2 text-sm font-medium text-[#6e6e73]">
-              直近14日間のAI利用で消費したapp tokensです。
+              {unlimited
+                ? "直近14日間のAI利用量をapp tokensに換算した値です。残高からは引かれません。"
+                : "直近14日間のAI利用で消費したapp tokensです。"}
             </p>
           </div>
           <div className="rounded-2xl bg-[#f5f5f7] px-4 py-3 text-right">

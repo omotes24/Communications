@@ -6,6 +6,13 @@ import {
   normalizeCommonTranscriptErrors,
   normalizeTranscriptForSubmit,
 } from "@/components/audio/transcript-auto-submit";
+import { startLevelMeter, type LevelMeter } from "@/lib/audio/level-meter";
+import {
+  endsWithSentenceMark,
+  looksUnfinishedText,
+  UtteranceCommitter,
+  VoiceActivityDetector,
+} from "@/lib/glasses/voice-activity";
 import type { RealtimeTranscriptionDelay } from "@/lib/openai/transcription-delay";
 
 export type TranscriptItem = {
@@ -33,10 +40,29 @@ type RealtimeSessionResponse = {
 
 type RealtimeTranscriptionOptions = {
   transcriptionDelay?: RealtimeTranscriptionDelay;
+  /**
+   * 音声の確定（input_audio_buffer.commit）の出し方。
+   * interval（既定）は一定間隔で確定する。utterance は音量から話の切れ目を見つけて、
+   * そこで確定する。単語の途中で区切られないぶん、認識の精度が上がる。音量を測れない
+   * 環境では interval と同じ動きになる。manual は自動では確定せず、呼び出し側が
+   * 話の切れ目で commit() を呼ぶ。
+   */
+  commitMode?: "interval" | "manual" | "utterance";
+  /**
+   * 雑音抑制の指定。省くとサーバーの設定（既定は far_field）を使う。
+   * 1 本の音声に近くの大きな声と遠くの小さな声が混ざるときは "off" にする
+   * （far_field は、大きな声のあとの小さな声を消してしまう）。
+   */
+  noiseReduction?: "off" | "near_field" | "far_field";
 };
 
 const groqSegmentMs = 2800;
 const realtimeCommitIntervalMs = 1800;
+/**
+ * 音量の通知がこの時間届かなければ、計測が止まったとみなす（音声の処理をブラウザに
+ * 止められたなど）。届くようになるまで、一定間隔の確定で補う。
+ */
+const levelStallMs = 3000;
 const realtimeRenewalLeadMs = 15_000;
 
 function getSupportedAudioMimeType(): string | undefined {
@@ -102,6 +128,13 @@ export function useRealtimeTranscription() {
   const peerRef = useRef<RTCPeerConnection | null>(null);
   const channelRef = useRef<RTCDataChannel | null>(null);
   const realtimeCommitIntervalRef = useRef<number | null>(null);
+  const levelMeterRef = useRef<LevelMeter | null>(null);
+  /** いま話している区切り（まだ確定していない発話）の、文字起こしの途中経過。 */
+  const partialRef = useRef<{ itemId: string; text: string } | null>(null);
+  /** 音量から見た声の様子。音量を測っていないときは null。 */
+  const voiceRef = useRef<{ lastLevelAt: number; lastSpeechAt: number } | null>(
+    null,
+  );
   const realtimeRenewalTimerRef = useRef<number | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunkSessionRef = useRef<{
@@ -119,6 +152,10 @@ export function useRealtimeTranscription() {
       window.clearInterval(realtimeCommitIntervalRef.current);
       realtimeCommitIntervalRef.current = null;
     }
+    levelMeterRef.current?.stop();
+    levelMeterRef.current = null;
+    partialRef.current = null;
+    voiceRef.current = null;
     if (chunkSessionRef.current) {
       chunkSessionRef.current.stopped = true;
       if (stopTracks) {
@@ -157,6 +194,7 @@ export function useRealtimeTranscription() {
       },
       body: JSON.stringify({
         transcriptionDelay: options.transcriptionDelay,
+        noiseReduction: options.noiseReduction,
       }),
     });
     if (!tokenResponse.ok) {
@@ -319,23 +357,80 @@ export function useRealtimeTranscription() {
         return;
       }
 
+      // 話の切れ目で確定している間は、声のない間も決まった間隔で区切って流す。その区切りは
+      // 文字が空で返るので、一覧には足さない。
+      let dropSilentItems = false;
+      // 確定を送った区切り。遅れて届くその区切りの途中経過は、次の発話のものとして扱わない。
+      let committedItemId: string | null = null;
       const peer = new RTCPeerConnection();
       peerRef.current = peer;
       stream.getAudioTracks().forEach((track) => peer.addTrack(track, stream));
       const channel = peer.createDataChannel("oai-events");
       channelRef.current = channel;
 
-      channel.addEventListener("open", () => {
+      const sendCommit = () => {
+        if (channel.readyState !== "open") {
+          return;
+        }
+        channel.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+      };
+      /** 一定間隔の確定。shouldCommit が false を返す間は送らない。 */
+      const startIntervalCommits = (shouldCommit: () => boolean) => {
         realtimeCommitIntervalRef.current = window.setInterval(() => {
-          if (channel.readyState !== "open") {
-            return;
+          if (shouldCommit()) {
+            sendCommit();
           }
-          channel.send(
-            JSON.stringify({
-              type: "input_audio_buffer.commit",
-            }),
-          );
         }, realtimeCommitIntervalMs);
+      };
+      /**
+       * 話の切れ目で確定する。音量を測れなければ、一定間隔の確定にする。計測が途中で
+       * 止まったときも、届くようになるまで一定間隔の確定で補う。
+       */
+      const startUtteranceCommits = async () => {
+        const detector = new VoiceActivityDetector();
+        // 文字起こしの途中経過が言いかけで終わっているあいだは、言い終わりの区切りを少し待つ。
+        const committer = new UtteranceCommitter(performance.now(), {
+          holdEnd: () => looksUnfinishedText(partialRef.current?.text ?? ""),
+          endEarly: () => endsWithSentenceMark(partialRef.current?.text ?? ""),
+        });
+        const startedAt = performance.now();
+        const voice = { lastLevelAt: startedAt, lastSpeechAt: startedAt };
+        const meter = await startLevelMeter(stream, (rms, seconds) => {
+          const now = performance.now();
+          voice.lastLevelAt = now;
+          const speech = detector.update(rms, seconds);
+          if (speech) {
+            voice.lastSpeechAt = now;
+          }
+          committer.onAudio(speech, now, now);
+          if (committer.poll(now)) {
+            committedItemId = partialRef.current?.itemId ?? committedItemId;
+            partialRef.current = null;
+            sendCommit();
+          }
+        });
+        if (peerRef.current !== peer || channel.readyState !== "open") {
+          // 計測の準備をしている間に、止められた。
+          meter?.stop();
+          return;
+        }
+        levelMeterRef.current = meter;
+        voiceRef.current = meter ? voice : null;
+        dropSilentItems = meter !== null;
+        startIntervalCommits(
+          () => !meter || performance.now() - voice.lastLevelAt > levelStallMs,
+        );
+      };
+
+      channel.addEventListener("open", () => {
+        if (options.commitMode === "manual") {
+          return;
+        }
+        if (options.commitMode === "utterance") {
+          void startUtteranceCommits();
+          return;
+        }
+        startIntervalCommits(() => true);
       });
 
       channel.addEventListener("close", () => {
@@ -343,11 +438,27 @@ export function useRealtimeTranscription() {
           window.clearInterval(realtimeCommitIntervalRef.current);
           realtimeCommitIntervalRef.current = null;
         }
+        if (peerRef.current === peer) {
+          levelMeterRef.current?.stop();
+          levelMeterRef.current = null;
+          voiceRef.current = null;
+        }
       });
 
       channel.addEventListener("message", (event) => {
         const data = JSON.parse(event.data as string) as RealtimeEvent;
         if (data.type === "conversation.item.input_audio_transcription.delta") {
+          const partialItemId = data.item_id ?? "pending";
+          if (partialItemId !== committedItemId) {
+            partialRef.current = {
+              itemId: partialItemId,
+              text: `${
+                partialRef.current?.itemId === partialItemId
+                  ? partialRef.current.text
+                  : ""
+              }${data.delta ?? ""}`,
+            };
+          }
           setItems((current) => {
             const id = data.item_id ?? "pending";
             const delta = normalizeCommonTranscriptErrors(data.delta ?? "");
@@ -379,12 +490,19 @@ export function useRealtimeTranscription() {
         if (
           data.type === "conversation.item.input_audio_transcription.completed"
         ) {
+          if (partialRef.current?.itemId === data.item_id) {
+            partialRef.current = null;
+          }
           setItems((current) => {
             const id = data.item_id ?? crypto.randomUUID();
             const transcript = normalizeTranscriptForSubmit(
               data.transcript ?? "",
             );
             const existing = current.some((item) => item.id === id);
+            if (!transcript && !existing && dropSilentItems) {
+              // 声のない区切り。何も足さない。
+              return current;
+            }
             if (!existing) {
               return [
                 {
@@ -437,5 +555,30 @@ export function useRealtimeTranscription() {
     }
   }
 
-  return { status, error, items, start, stop, setItems };
+  /** いままでに送った音声を 1 つの区切りとして確定する。送れたら true。 */
+  const commit = useCallback((): boolean => {
+    const channel = channelRef.current;
+    if (!channel || channel.readyState !== "open") {
+      return false;
+    }
+    channel.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+    return true;
+  }, []);
+
+  /**
+   * 声が止んでからの時間（ミリ秒）。音量を測っていないとき（一定間隔の確定で動いている
+   * とき）や、計測が止まっているときは null。
+   */
+  const quietMs = useCallback((): number | null => {
+    const voice = voiceRef.current;
+    if (!voice) {
+      return null;
+    }
+    const now = performance.now();
+    return now - voice.lastLevelAt > levelStallMs
+      ? null
+      : now - voice.lastSpeechAt;
+  }, []);
+
+  return { status, error, items, start, stop, setItems, commit, quietMs };
 }

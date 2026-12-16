@@ -79,8 +79,7 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     try {
-      const client = createOpenAIClient();
-      const response = await client.responses.parse(
+      const response = await createOpenAIClient().responses.parse(
         {
           model: env.GROUP_DISCUSSION_MODEL,
           input: buildGroupDiscussionAiTurnPrompt(body),

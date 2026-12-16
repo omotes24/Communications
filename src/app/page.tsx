@@ -9,7 +9,7 @@ import { AppShell } from "@/components/layout/AppShell";
 export const dynamic = "force-dynamic";
 
 export default function Home() {
-  const appName = process.env.NEXT_PUBLIC_APP_NAME ?? "Yell for You 1.3";
+  const appName = process.env.NEXT_PUBLIC_APP_NAME ?? "Yell for You 1.5";
 
   return (
     <AppShell>

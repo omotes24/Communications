@@ -1,7 +1,13 @@
+import type { TranscriptionCreateParamsNonStreaming } from "openai/resources/audio/transcriptions";
+
 import { requireApiUser } from "@/lib/auth/server";
 import { createOpenAIClient } from "@/lib/openai/client";
 import { getServerEnv } from "@/lib/openai/env";
-import { japaneseInterviewTranscriptionPrompt } from "@/lib/openai/transcription";
+import {
+  fileTranscriptionModel,
+  japaneseInterviewTranscriptionPrompt,
+  transcriptionLanguageOptions,
+} from "@/lib/openai/transcription";
 import { jsonError, toPublicError } from "@/lib/privacy/logging";
 import { estimateAudioTokens } from "@/lib/tokens/ai-estimates";
 import {
@@ -14,6 +20,8 @@ import {
 
 export const dynamic = "force-dynamic";
 
+const maxAudioFileBytes = 12 * 1024 * 1024;
+
 export async function POST(request: Request): Promise<Response> {
   const auth = await requireApiUser();
   if (!auth.ok) {
@@ -21,12 +29,22 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   try {
-    const env = getServerEnv();
     const formData = await request.formData();
     const audio = formData.get("audio");
     if (!(audio instanceof File)) {
       return jsonError("音声ファイルが送信されていません", 400);
     }
+    const retry = formData.get("purpose") === "retry";
+    if (audio.size > maxAudioFileBytes) {
+      return jsonError("音声ファイルは12MB以下にしてください。", 413);
+    }
+    const env = getServerEnv();
+    // リアルタイム専用のモデル（gpt-live-transcribe など）はファイルを受け付けないので、
+    // OpenAI では gpt-transcribe を使う。
+    const model =
+      env.AI_PROVIDER === "openai"
+        ? fileTranscriptionModel(env.TRANSCRIPTION_MODEL)
+        : env.TRANSCRIPTION_MODEL;
     const { requestId, operationId } = createRequestIds(request);
     const estimate = estimateAudioTokens(audio);
     const reservation = await reserveAiTokens({
@@ -35,13 +53,15 @@ export async function POST(request: Request): Promise<Response> {
       operationId,
       feature: "transcribe-audio",
       provider: env.AI_PROVIDER,
-      model: env.TRANSCRIPTION_MODEL,
+      model,
       estimatedAmount: estimate.amount,
       metadata: { audioBytes: audio.size },
     });
 
     if (env.AI_MOCK_MODE) {
-      await settleAiTokens(reservation, { audioSeconds: estimate.audioSeconds });
+      await settleAiTokens(reservation, {
+        audioSeconds: estimate.audioSeconds,
+      });
       return Response.json({
         text: "モックモードでは実音声の文字起こしは行いません。手動入力を使用してください。",
       });
@@ -49,14 +69,21 @@ export async function POST(request: Request): Promise<Response> {
 
     try {
       const client = createOpenAIClient();
+      // グラスの面接画面が、リアルタイムの文字起こしで落ちた区切りをやり直すとき（retry）は
+      // プロンプトを付けない。無音に近い音でプロンプトを文字にしてしまうことがあるため。
+      // languages と keywords は SDK の型にまだないので、型を合わせて渡す。
       const transcription = await client.audio.transcriptions.create({
         file: audio,
-        model: env.TRANSCRIPTION_MODEL,
-        language: "ja",
-        prompt: japaneseInterviewTranscriptionPrompt,
-      });
+        model,
+        ...(env.AI_PROVIDER === "openai"
+          ? transcriptionLanguageOptions(model)
+          : { language: "ja" }),
+        ...(retry ? {} : { prompt: japaneseInterviewTranscriptionPrompt }),
+      } as TranscriptionCreateParamsNonStreaming);
 
-      await settleAiTokens(reservation, { audioSeconds: estimate.audioSeconds });
+      await settleAiTokens(reservation, {
+        audioSeconds: estimate.audioSeconds,
+      });
       return Response.json({ text: transcription.text ?? "" });
     } catch (error) {
       await releaseAiTokenReservation(reservation, "api_failed");

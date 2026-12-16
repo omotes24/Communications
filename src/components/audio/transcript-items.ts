@@ -1,12 +1,12 @@
 import type { TranscriptItem } from "@/components/audio/use-realtime-transcription";
 import {
+  buildHeardContext,
   normalizeCommonTranscriptErrors,
   normalizeTranscriptForSubmit,
 } from "@/components/audio/transcript-auto-submit";
 
 const mergeWindowMs = 45_000;
-const repeatedJapanesePhrasePattern =
-  /([\u3040-\u30ff\u3400-\u9fff]{2,6})\1/g;
+const repeatedJapanesePhrasePattern = /([\u3040-\u30ff\u3400-\u9fff]{2,6})\1/g;
 
 function normalizeMergedTranscript(text: string): string {
   return normalizeTranscriptForSubmit(
@@ -78,7 +78,45 @@ export function mergeTranscriptItemsForReading(
   return mergedItems;
 }
 
-export function formatTranscriptItemsForReading(items: TranscriptItem[]): string {
+/**
+ * 質問に添える「質問を含む発話」（buildHeardContext）を、読みやすくまとめた項目から作る。
+ *
+ * まとめた項目は、45 秒以内の同じ話者の発話をつないでいるので、前の質問まで入っている
+ * ことがある。前の質問を回答案の生成に見せないよう、まとめる前の発話を新しいほうから
+ * 足していき、質問が収まったところまでの発話だけから作る（ふつうは最後の発話 1 つ）。
+ * まとめる前の発話が見つからないときは、まとめた文から作る。
+ */
+export function heardContextFor(
+  mergedItem: TranscriptItem,
+  rawItems: TranscriptItem[],
+  question: string,
+): string {
+  const normalizedQuestion = normalizeTranscriptForSubmit(question);
+  // まとめた項目の id は、元の発話の id を ":" でつないだもの。
+  const ids = new Set(mergedItem.id.split(":"));
+  const utterances = rawItems
+    .filter(
+      (item) =>
+        ids.has(item.id) &&
+        item.source === mergedItem.source &&
+        item.text.trim(),
+    )
+    .sort((left, right) => left.createdAt - right.createdAt);
+  let joined = "";
+  for (let index = utterances.length - 1; index >= 0; index -= 1) {
+    joined = joined
+      ? joinTranscriptText(utterances[index].text, joined)
+      : utterances[index].text;
+    if (normalizeTranscriptForSubmit(joined).includes(normalizedQuestion)) {
+      return buildHeardContext(joined, question);
+    }
+  }
+  return buildHeardContext(mergedItem.text, question);
+}
+
+export function formatTranscriptItemsForReading(
+  items: TranscriptItem[],
+): string {
   return mergeTranscriptItemsForReading(items)
     .map((item) => item.text)
     .join(" ")

@@ -306,8 +306,7 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     try {
-      const client = createOpenAIClient();
-      const response = await client.responses.parse(
+      const response = await createOpenAIClient().responses.parse(
         {
           model: env.CLASSIFIER_MODEL,
           instructions: PROFILE_IMPORT_INSTRUCTIONS,

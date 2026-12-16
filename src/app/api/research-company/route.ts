@@ -20,7 +20,7 @@ import {
   type ResearchCompanyRequest,
 } from "@/lib/schemas/interview";
 import {
-  COMPANY_RESEARCH_MAX_OUTPUT_TOKENS,
+  COMPANY_RESEARCH_OUTPUT_TOKEN_LIMIT,
   estimateResearchCompanyTokens,
 } from "@/lib/tokens/ai-estimates";
 import {
@@ -145,19 +145,51 @@ function countWebSearchCalls(response: unknown): number {
   }, 0);
 }
 
-async function runStructuredCompanyResearch(
+type CompanyResearchAttempt = CompanyResearchResult & {
+  /** 出力が max_output_tokens に達し、途中までしか返らなかった。 */
+  truncated: boolean;
+};
+
+function parseCompanyResearchOutput(
+  text: string,
+): CompanyResearchOutput | null {
+  try {
+    const result = companyResearchOutputSchema.safeParse(JSON.parse(text));
+    return result.success ? result.data : null;
+  } catch {
+    // 途中で切れた出力は JSON が閉じていない。
+    return null;
+  }
+}
+
+function addUsage(first: UsageParts, second: UsageParts): UsageParts {
+  return {
+    inputTokens: (first.inputTokens ?? 0) + (second.inputTokens ?? 0),
+    cachedInputTokens:
+      (first.cachedInputTokens ?? 0) + (second.cachedInputTokens ?? 0),
+    outputTokens: (first.outputTokens ?? 0) + (second.outputTokens ?? 0),
+    reasoningTokens:
+      (first.reasoningTokens ?? 0) + (second.reasoningTokens ?? 0),
+    webSearchCalls: (first.webSearchCalls ?? 0) + (second.webSearchCalls ?? 0),
+  };
+}
+
+async function requestCompanyResearch(
   client: ReturnType<typeof createOpenAIClient>,
   model: string,
   body: ResearchCompanyRequest,
   signal: AbortSignal,
   useWebSearch: boolean,
-): Promise<CompanyResearchResult> {
-  const response = await client.responses.parse(
+  maxOutputTokens: number,
+): Promise<CompanyResearchAttempt> {
+  // responses.parse は、出力が上限で切れると JSON.parse の例外をそのまま投げる。
+  // 切れたかどうかを status で見分けられるよう、create で受けてここで解析する。
+  const response = await client.responses.create(
     {
       model,
       instructions: COMPANY_RESEARCH_INSTRUCTIONS,
       input: buildCompanyResearchInput(body),
-      max_output_tokens: COMPANY_RESEARCH_MAX_OUTPUT_TOKENS,
+      max_output_tokens: maxOutputTokens,
       ...(useWebSearch
         ? {
             tools: [
@@ -179,7 +211,8 @@ async function runStructuredCompanyResearch(
   );
 
   return {
-    output: response.output_parsed,
+    output: parseCompanyResearchOutput(response.output_text),
+    truncated: response.status === "incomplete",
     usage: {
       ...extractOpenAIUsage(response),
       webSearchCalls: useWebSearch
@@ -187,6 +220,37 @@ async function runStructuredCompanyResearch(
         : 0,
     },
   };
+}
+
+async function runStructuredCompanyResearch(
+  client: ReturnType<typeof createOpenAIClient>,
+  model: string,
+  body: ResearchCompanyRequest,
+  signal: AbortSignal,
+  useWebSearch: boolean,
+): Promise<CompanyResearchResult> {
+  const first = await requestCompanyResearch(
+    client,
+    model,
+    body,
+    signal,
+    useWebSearch,
+    COMPANY_RESEARCH_OUTPUT_TOKEN_LIMIT,
+  );
+  if (first.output || !first.truncated) {
+    return { output: first.output, usage: first.usage };
+  }
+
+  // 上限で切れた。上限を 2 倍にして 1 回だけやり直す。
+  const retry = await requestCompanyResearch(
+    client,
+    model,
+    body,
+    signal,
+    useWebSearch,
+    COMPANY_RESEARCH_OUTPUT_TOKEN_LIMIT * 2,
+  );
+  return { output: retry.output, usage: addUsage(first.usage, retry.usage) };
 }
 
 export async function POST(request: Request): Promise<Response> {

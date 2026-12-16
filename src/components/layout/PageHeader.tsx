@@ -15,7 +15,7 @@ export function PageHeader({
   compact?: boolean;
   dense?: boolean;
 }) {
-  const appName = process.env.NEXT_PUBLIC_APP_NAME ?? "Yell for You 1.3";
+  const appName = process.env.NEXT_PUBLIC_APP_NAME ?? "Yell for You 1.5";
   const isDark = tone === "dark";
 
   return (

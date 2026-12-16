@@ -13,7 +13,7 @@ const enabledBooleanEnvSchema = z
   .default("true")
   .transform((value) => value === "true" || value === "1");
 
-const defaultCompanyIntelligenceResearchModel = "gpt-5.6-terra";
+const defaultCompanyIntelligenceResearchModel = "gpt-6.1-terra";
 const miniModelPattern = /(?:^|[-_.])mini(?:$|[-_.])/;
 
 const serverEnvSchema = z.object({
@@ -21,27 +21,32 @@ const serverEnvSchema = z.object({
   AI_MOCK_MODE: booleanEnvSchema,
   OPENAI_API_KEY: z.string().trim().min(1).optional(),
   OPENAI_BASE_URL: z.string().trim().url().optional(),
-  OPENAI_TRANSCRIPTION_MODEL: z.string().default("gpt-realtime-whisper"),
+  // リアルタイムの文字起こし。gpt-live-transcribe は gpt-realtime-whisper の後継で、
+  // 面接の頻出語（keywords）を渡せる。
+  OPENAI_TRANSCRIPTION_MODEL: z.string().default("gpt-live-transcribe"),
   OPENAI_TRANSCRIPTION_DELAY: z
     .enum(realtimeTranscriptionDelays)
     .default("high"),
   OPENAI_AUDIO_NOISE_REDUCTION: z
     .enum(["near_field", "far_field", "off"])
     .default("far_field"),
-  OPENAI_CLASSIFIER_MODEL: z.string().default("gpt-5.4-nano"),
-  OPENAI_ANSWER_MODEL: z.string().default("gpt-5.6-luna"),
-  OPENAI_RESEARCH_MODEL: z.string().default("gpt-5.6-terra"),
-  OPENAI_COMPANY_RESEARCH_MODEL: z.string().default("gpt-5.6-sol"),
-  OPENAI_INTERVIEW_LEARNING_MODEL: z.string().default("gpt-5.6-sol"),
-  OPENAI_QUESTION_SOLVER_MODEL: z.string().default("gpt-5.6-terra"),
-  OPENAI_GROUP_DISCUSSION_MODEL: z.string().default("gpt-5.6-terra"),
+  OPENAI_CLASSIFIER_MODEL: z.string().default("gpt-6-luna"),
+  OPENAI_ANSWER_MODEL: z.string().default("gpt-6-luna"),
+  // 回答案の処理の速さ。fast（Fast モード）は料金が 2 倍で、回答案が出そろうのが速い
+  // （gpt-6-luna の実測で 2.2 秒 → 1.7 秒）。default にすると通常の処理。
+  OPENAI_ANSWER_SERVICE_TIER: z.enum(["default", "fast"]).default("fast"),
+  OPENAI_RESEARCH_MODEL: z.string().default("gpt-6.1-terra"),
+  OPENAI_COMPANY_RESEARCH_MODEL: z.string().default("gpt-6.2-sol"),
+  OPENAI_INTERVIEW_LEARNING_MODEL: z.string().default("gpt-6.2-sol"),
+  OPENAI_QUESTION_SOLVER_MODEL: z.string().default("gpt-6.1-terra"),
+  OPENAI_GROUP_DISCUSSION_MODEL: z.string().default("gpt-6.1-terra"),
   OPENAI_GD_MOCK_MODE: booleanEnvSchema,
   COMPANY_INTELLIGENCE_STRICT_MODE: enabledBooleanEnvSchema,
   COMPANY_INTELLIGENCE_MOCK_MODE: booleanEnvSchema,
   COMPANY_INTELLIGENCE_DEEP_RESEARCH_MODEL: z
     .string()
     .default(defaultCompanyIntelligenceResearchModel),
-  COMPANY_INTELLIGENCE_SYNTHESIS_MODEL: z.string().default("gpt-5.6-terra"),
+  COMPANY_INTELLIGENCE_SYNTHESIS_MODEL: z.string().default("gpt-6.1-terra"),
   OPENAI_MOCK_MODE: booleanEnvSchema,
   GROQ_API_KEY: z.string().trim().min(1).optional(),
   GROQ_TRANSCRIPTION_MODEL: z.string().default("whisper-large-v3-turbo"),
@@ -77,6 +82,8 @@ export function getServerEnv(): ServerEnv {
     OPENAI_AUDIO_NOISE_REDUCTION: process.env.OPENAI_AUDIO_NOISE_REDUCTION,
     OPENAI_CLASSIFIER_MODEL: process.env.OPENAI_CLASSIFIER_MODEL,
     OPENAI_ANSWER_MODEL: process.env.OPENAI_ANSWER_MODEL,
+    OPENAI_ANSWER_SERVICE_TIER:
+      process.env.OPENAI_ANSWER_SERVICE_TIER || undefined,
     OPENAI_RESEARCH_MODEL: process.env.OPENAI_RESEARCH_MODEL,
     OPENAI_COMPANY_RESEARCH_MODEL: process.env.OPENAI_COMPANY_RESEARCH_MODEL,
     OPENAI_INTERVIEW_LEARNING_MODEL:

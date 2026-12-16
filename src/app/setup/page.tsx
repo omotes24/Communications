@@ -24,25 +24,25 @@ const apiRoutes = [
 ];
 
 export default function SetupPage() {
-  const appName = process.env.NEXT_PUBLIC_APP_NAME ?? "Yell for You 1.3";
+  const appName = process.env.NEXT_PUBLIC_APP_NAME ?? "Yell for You 1.5";
   const companyInputCopy = getCompanyInputCopy();
   const aiProvider = "openai";
   const providerName = "OpenAI API";
   const providerStatus = "OpenAI APIで動作";
   const modelRoleText =
-    "OpenAI APIを使う設定では、音声文字起こし、質問判定、回答生成、面接前準備を用途別のOpenAIモデルに分けています。通常回答はgpt-5.6-luna、高精度回答はgpt-5.6-terra、会社調査と面接前学習はgpt-5.6-solを使います。会社調査ではweb searchも使います。";
+    "OpenAI APIを使う設定では、音声文字起こし、質問判定、回答生成、面接前準備を用途別のOpenAIモデルに分けています。音声文字起こしはgpt-live-transcribe、質問判定と通常回答はgpt-6-luna、高精度回答はgpt-6.1-terra、会社調査と面接前学習はgpt-6.2-solを使います。会社調査ではweb searchも使います。";
   const envExample = `AI_PROVIDER=openai
 NEXT_PUBLIC_AI_PROVIDER=openai
 OPENAI_API_KEY=新しいAPIキー
 
-OPENAI_TRANSCRIPTION_MODEL=gpt-realtime-whisper
+OPENAI_TRANSCRIPTION_MODEL=gpt-live-transcribe
 OPENAI_TRANSCRIPTION_DELAY=high
 OPENAI_AUDIO_NOISE_REDUCTION=far_field
-OPENAI_CLASSIFIER_MODEL=gpt-5.4-nano
-OPENAI_ANSWER_MODEL=gpt-5.6-luna
-OPENAI_RESEARCH_MODEL=gpt-5.6-terra
-OPENAI_COMPANY_RESEARCH_MODEL=gpt-5.6-sol
-OPENAI_INTERVIEW_LEARNING_MODEL=gpt-5.6-sol
+OPENAI_CLASSIFIER_MODEL=gpt-6-luna
+OPENAI_ANSWER_MODEL=gpt-6-luna
+OPENAI_RESEARCH_MODEL=gpt-6.1-terra
+OPENAI_COMPANY_RESEARCH_MODEL=gpt-6.2-sol
+OPENAI_INTERVIEW_LEARNING_MODEL=gpt-6.2-sol
 
 AI_MOCK_MODE=false`;
   const systemFlow = [
@@ -223,8 +223,8 @@ AI_MOCK_MODE=false`;
               キーの変更場所
             </h2>
             <p className="mt-3 text-sm font-medium leading-7 text-[#6e6e73]">
-              ローカルではプロジェクト直下の `.env.local`、VercelではProject
-              SettingsのEnvironment Variablesを変更します。
+              ローカルではプロジェクト直下の `.env.local`、CloudflareではWorker
+              SettingsのVariables and Secretsを変更します。
             </p>
           </div>
 

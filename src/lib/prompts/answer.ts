@@ -144,6 +144,7 @@ export function buildAnswerInstructions(
     "12. evidenceUsed と missingInformation は内部管理用として最小限にし、回答本文には出さない",
     "13. 捻った質問でも、登録情報から一番近い経験に接続して答える",
     "14. 長文質問では、前置きや確認文を捨て、最後に聞かれている主質問へ直接答える",
+    "14a. 入力に「面接官の発話」があるとき、質問はその発話から切り出したものである。質問だけでは何について聞かれているか（主語、対象、条件）が分からないときは、発話から補って答える。発話にしか出てこない前置きや、すでに済んだ別の話題には答えない。このとき draft.question には、発話から補った、何を聞かれているかが分かる短い質問文を書く（前置きは入れない）",
     "15. 深掘り質問では、直近会話の回答内容を踏まえ、同じ話を繰り返さず一段具体化する",
     "15a. 直近会話ですでに使った体験談を再度使う場合は、背景説明・状況説明を1文以内に省略し、前回との差分、学び、意思決定、工夫、反省、企業との接続など新しい角度を中心に答える",
     "15b. 同じ体験談を続けて使う必要がない場合は、登録情報から別の体験談を優先して選ぶ",
@@ -216,8 +217,10 @@ export function buildAnswerInput(request: GenerateAnswerRequest): string {
     request.answerLanguage === "en"
       ? "回答言語: English。質問は日本語訳として扱い、回答本文は英語で作る"
       : "回答言語: 日本語";
+  const heardContext = request.heardContext?.trim();
   return [
     `質問: ${request.question}`,
+    ...(heardContext ? [`面接官の発話: ${heardContext}`] : []),
     `分類: ${request.category}`,
     `回答モード: ${answerMode}`,
     answerLanguage,

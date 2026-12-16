@@ -60,8 +60,9 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     try {
-      const client = createOpenAIClient({ timeoutMs: 55_000 });
-      const response = await client.responses.parse(
+      const response = await createOpenAIClient({
+        timeoutMs: 55_000,
+      }).responses.parse(
         {
           model: env.GROUP_DISCUSSION_MODEL,
           input: buildGroupDiscussionFinalPrompt(body),

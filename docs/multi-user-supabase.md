@@ -1,10 +1,10 @@
-# Yell for You 1.3 Multi-user Setup
+# Yell for You 1.5 Multi-user Setup
 
 ## Supabase
 
 1. Supabase projectを作成します。
 2. SQL editor または Supabase CLI で `supabase/migrations` のmigrationを順番に適用します。
-3. AuthenticationのEmail providerを有効にし、Site URLをVercel本番URLへ設定します。
+3. AuthenticationのEmail providerを有効にし、Site URLをCloudflare本番URLへ設定します。
 4. Redirect URLsに以下を追加します。
    - `http://localhost:3000/auth/callback`
    - `https://<your-domain>/auth/callback`
@@ -12,14 +12,15 @@
 
 Staging/Production分離、SMTP、Previewデプロイ、RLS検証、rollbackは `docs/staging-hardening-runbook.md` を参照してください。
 
-## Vercel
+## Cloudflare Workers
 
-Vercel Environment Variablesに次を設定します。
+Cloudflare WorkerのVariables and Secretsに次を設定します。秘密値は必ずSecretとして
+登録し、`NEXT_PUBLIC_*` はWorkers BuildsのBuild Variablesにも登録します。
 
 ```env
 NEXT_PUBLIC_SUPABASE_URL=
 NEXT_PUBLIC_SUPABASE_ANON_KEY=
-NEXT_PUBLIC_APP_NAME=Yell for You 1.3
+NEXT_PUBLIC_APP_NAME=Yell for You 1.5
 SUPABASE_SERVICE_ROLE_KEY=
 
 AI_PROVIDER=openai
@@ -57,6 +58,8 @@ npm run dev
 同意した場合だけ `/api/storage/import-local` へ送信し、`local_storage_imports` の `import_id` と `migration_version` で二重移行を防止します。同意しない限り既存localStorageデータはサーバーに送信しません。移行または拒否後は、別アカウントへ旧ブラウザデータが見えないようにローカルのアプリデータを削除します。
 
 ## Token Model
+
+既定は使い放題で、以下のトークン制は `NEXT_PUBLIC_UNLIMITED_USAGE=false` のときだけ動きます。使い放題のあいだは残高の確認・予約・引き落としをせず、利用の記録（`ai_usage_events`）だけを残します。
 
 アプリ内トークンはOpenAI/Groqの生API tokenとは別物です。
 

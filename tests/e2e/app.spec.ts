@@ -100,6 +100,25 @@ test("public legal and help pages render", async ({ page }) => {
   }
 });
 
+test("usage is unlimited by default: no balance and no purchase", async ({
+  page,
+}) => {
+  await page.goto("/pricing");
+  await expect(
+    page.getByText("現在は使い放題です。トークンの購入は不要です。"),
+  ).toBeVisible();
+
+  await page.goto("/account/usage");
+  await expect(
+    page.getByRole("heading", { level: 1, name: "利用履歴" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "日別のAI利用量" }),
+  ).toBeVisible();
+  await expect(page.getByText("利用可能残高")).toHaveCount(0);
+  await expect(page.getByText("直近のトークン増減")).toHaveCount(0);
+});
+
 test("home message and theme customizer stay available", async ({ page }) => {
   await page.goto("/");
   await page.evaluate(() => localStorage.clear());
