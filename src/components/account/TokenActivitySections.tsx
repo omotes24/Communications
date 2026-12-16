@@ -22,7 +22,8 @@ type LedgerEvent = {
 
 type TokenActivitySectionsProps = {
   usage: UsageEvent[];
-  ledger: LedgerEvent[];
+  /** トークンの増減。使い放題のときは null（欄ごと出さない）。 */
+  ledger: LedgerEvent[] | null;
 };
 
 export function TokenActivitySections({
@@ -32,15 +33,16 @@ export function TokenActivitySections({
   const [showAllUsage, setShowAllUsage] = useState(false);
   const [showAllLedger, setShowAllLedger] = useState(false);
   const visibleUsage = showAllUsage ? usage : usage.slice(0, collapsedLimit);
-  const visibleLedger = showAllLedger ? ledger : ledger.slice(0, collapsedLimit);
+  const ledgerRows = ledger ?? [];
+  const visibleLedger = showAllLedger
+    ? ledgerRows
+    : ledgerRows.slice(0, collapsedLimit);
 
   return (
     <>
       <section className="mt-6 rounded-[28px] bg-white p-6 shadow-sm ring-1 ring-black/[0.06]">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-xl font-semibold tracking-tight">
-            直近のAI利用
-          </h2>
+          <h2 className="text-xl font-semibold tracking-tight">直近のAI利用</h2>
           {usage.length > collapsedLimit ? (
             <button
               type="button"
@@ -86,39 +88,41 @@ export function TokenActivitySections({
         </div>
       </section>
 
-      <section className="mt-6 rounded-[28px] bg-white p-6 shadow-sm ring-1 ring-black/[0.06]">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-xl font-semibold tracking-tight">
-            直近のトークン増減
-          </h2>
-          {ledger.length > collapsedLimit ? (
-            <button
-              type="button"
-              onClick={() => setShowAllLedger((current) => !current)}
-              className="inline-flex h-9 items-center rounded-full bg-[#f5f5f7] px-4 text-xs font-semibold text-[#1d1d1f] transition hover:bg-[#e8e8ed]"
-            >
-              {showAllLedger ? "折りたたむ" : "全体表示"}
-            </button>
-          ) : null}
-        </div>
-        <div className="mt-4 grid gap-2">
-          {visibleLedger.map((event) => (
-            <div
-              key={`${event.created_at}-${event.event_type}-${event.amount}`}
-              className="grid gap-2 rounded-2xl bg-[#f5f5f7] p-4 text-sm font-semibold sm:grid-cols-[160px_1fr_120px]"
-            >
-              <span>{formatDate(event.created_at)}</span>
-              <span>{event.feature ?? event.event_type}</span>
-              <span>{Number(event.amount).toLocaleString()}</span>
-            </div>
-          ))}
-          {ledger.length === 0 ? (
-            <p className="text-sm font-medium text-[#6e6e73]">
-              まだトークン増減はありません。
-            </p>
-          ) : null}
-        </div>
-      </section>
+      {ledger ? (
+        <section className="mt-6 rounded-[28px] bg-white p-6 shadow-sm ring-1 ring-black/[0.06]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-xl font-semibold tracking-tight">
+              直近のトークン増減
+            </h2>
+            {ledgerRows.length > collapsedLimit ? (
+              <button
+                type="button"
+                onClick={() => setShowAllLedger((current) => !current)}
+                className="inline-flex h-9 items-center rounded-full bg-[#f5f5f7] px-4 text-xs font-semibold text-[#1d1d1f] transition hover:bg-[#e8e8ed]"
+              >
+                {showAllLedger ? "折りたたむ" : "全体表示"}
+              </button>
+            ) : null}
+          </div>
+          <div className="mt-4 grid gap-2">
+            {visibleLedger.map((event) => (
+              <div
+                key={`${event.created_at}-${event.event_type}-${event.amount}`}
+                className="grid gap-2 rounded-2xl bg-[#f5f5f7] p-4 text-sm font-semibold sm:grid-cols-[160px_1fr_120px]"
+              >
+                <span>{formatDate(event.created_at)}</span>
+                <span>{event.feature ?? event.event_type}</span>
+                <span>{Number(event.amount).toLocaleString()}</span>
+              </div>
+            ))}
+            {ledgerRows.length === 0 ? (
+              <p className="text-sm font-medium text-[#6e6e73]">
+                まだトークン増減はありません。
+              </p>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
     </>
   );
 }

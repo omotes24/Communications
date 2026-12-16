@@ -103,6 +103,10 @@ HELP_CONTACT_TO_EMAIL=
 Workers BuildsではBuild Variablesにも登録し、変更後に再デプロイします。Productionは
 `NEXT_PUBLIC_SITE_URL=https://www.yell-for-you.jp` です。
 
+既定は使い放題で、アプリ内トークンは使いません（残高の確認・引き落とし・購入の導線を出さず、
+利用の記録だけを残します）。トークン制に戻すときだけ `NEXT_PUBLIC_UNLIMITED_USAGE=false` を
+設定し、ビルドし直します。
+
 ## Supabase
 
 Supabase Auth、RLS付きPostgres、アプリ内トークン台帳を使います。

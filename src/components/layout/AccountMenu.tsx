@@ -59,6 +59,18 @@ export function AccountMenu({ tone = "light" }: { tone?: "light" | "dark" }) {
     }
 
     const fallbackEmail = user.email ?? null;
+    if (isUnlimitedUsage()) {
+      // 使い放題のときは残高を出さないので、取りに行かない。
+      setState({
+        status: "authenticated",
+        email: fallbackEmail,
+        availableBalance: null,
+        reservedBalance: null,
+        walletStatus: "ready",
+      });
+      return;
+    }
+
     setState({
       status: "authenticated",
       email: fallbackEmail,
@@ -74,15 +86,16 @@ export function AccountMenu({ tone = "light" }: { tone?: "light" | "dark" }) {
       if (!response.ok) {
         throw new Error("account_summary_unavailable");
       }
+      // wallet は、サーバーが使い放題のときは null。
       const data = (await response.json()) as {
         email: string | null;
-        wallet: { available_balance: number; reserved_balance: number };
+        wallet: { available_balance: number; reserved_balance: number } | null;
       };
       setState({
         status: "authenticated",
         email: data.email ?? fallbackEmail,
-        availableBalance: data.wallet.available_balance,
-        reservedBalance: data.wallet.reserved_balance,
+        availableBalance: data.wallet?.available_balance ?? null,
+        reservedBalance: data.wallet?.reserved_balance ?? null,
         walletStatus: "ready",
       });
     } catch {

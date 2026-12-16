@@ -59,6 +59,8 @@ npm run dev
 
 ## Token Model
 
+既定は使い放題で、以下のトークン制は `NEXT_PUBLIC_UNLIMITED_USAGE=false` のときだけ動きます。使い放題のあいだは残高の確認・予約・引き落としをせず、利用の記録（`ai_usage_events`）だけを残します。
+
 アプリ内トークンはOpenAI/Groqの生API tokenとは別物です。
 
 - 残高は `token_wallets` のBIGINT整数で管理します。
